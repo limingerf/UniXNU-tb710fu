@@ -1,0 +1,21 @@
+diff --git a/iokit/Kernel/IOMemoryDescriptor.cpp b/iokit/Kernel/IOMemoryDescriptor.cpp
+--- a/iokit/Kernel/IOMemoryDescriptor.cpp
++++ b/iokit/Kernel/IOMemoryDescriptor.cpp
+@@ -3534,6 +3534,17 @@
+ 	else {
+ 		do {
+ 			if (!_wireCount) {
++				// Capture the caller before panic, including on boards without a panic-info header.
++				void *frames[12];
++				const unsigned count = OSBacktrace(frames, sizeof(frames) / sizeof(frames[0]));
++				printf("TB710FU DMA unwired op=%#x params=%#x flags=%#x offset=%#llx size=%#llx mapped=%u requested=%u frames=%u\n",
++				    (unsigned)op, (unsigned)params, (unsigned)_flags,
++				    (unsigned long long)offset, (unsigned long long)_length,
++				    (unsigned)mapped, (unsigned)isP->fIO.fMapped, count);
++				for (unsigned frame = 0; frame < count; frame++) {
++					printf("TB710FU DMA frame %u: 0x%016llx\n",
++					    frame, (unsigned long long)(uintptr_t)frames[frame]);
++				}
+ 				panic("IOGMD: not wired for the IODMACommand");
+ 			}
+ 

@@ -21,6 +21,7 @@ patch_series = [
   "os:patches/xnu/series",
   "device:patches/xnu/core/series",
   "device:patches/xnu/gpu-abi/series",
+  "device:patches/xnu/experiments/series",
 ]
 archives = [
   "build-corecrypto-14.py",
