@@ -44,10 +44,11 @@ gMemoryDescriptor[] = {
   {"TZApps_Reserved",     0xD8800000, 0x093B0000, AddMem, MEM_RES, UNCACHEABLE, Reserv, UNCACHED_UNBUFFERED_XN},
   // 0xE1BB0000..0xF37FFFFF (284 MiB) is free System RAM below trust_ui_vm_region@f3800000.
   {"RAM_Low3",            0xE1BB0000, 0x11C50000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,   WRITE_BACK_XN},
-  // Bank 1 (6 GiB total: 763 MiB + 159 MiB + 5120 MiB = 5.90 GiB free, holes at 0x8AFB00000 and 0x8B9F00000).
-  {"RAM_Mid0",            0x880000000, 0x2FB00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,  WRITE_BACK_XN},
-  {"RAM_Mid1",            0x8B0000000, 0x09F00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,  WRITE_BACK_XN},
-  {"RAM_High",            0x8C0000000, 0x140000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  // 12 GiB SKU (live FDT 2026-12-19): 0x2F900000 + 0x7F00000 + 0xC0000000 + 0x180000000 = 9.87 GiB free.
+  {"RAM_Mid0",            0x880000000, 0x2F900000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,  WRITE_BACK_XN},
+  {"RAM_Mid1",            0x8B0000000, 0x07F00000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv,  WRITE_BACK_XN},
+  {"RAM_High0",           0x8C0000000, 0x0C0000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
+  {"RAM_High1",           0x980000000, 0x180000000, AddMem, SYS_MEM, SYS_MEM_CAP, Conv, WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM_Base",           0x14680000, 0x0002A000, NoHob,  MMAP_IO, INITIALIZED, Conv,   NS_DEVICE},
