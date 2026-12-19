@@ -207,7 +207,7 @@ partially-occluded-display = 0
 
 [payload.adt]
 chip_id = "0x6050"
-owned_memory_size = "0x180000000"
+owned_memory_size = "0x280000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000"]
