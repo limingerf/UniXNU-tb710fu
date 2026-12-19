@@ -1,41 +1,11 @@
-Subject: [PATCH] DarwinBoot: expand an LZMA-compressed kernel before parsing
-
-The macOS 27 kernel fileset is 137 MiB and cannot fit the 81 MiB of usable
-vendor_boot ramdisk on this board. LZMA brings it to about 23 MiB. This patch
-makes DarwinBoot recognise that container and expand it into an
-address-constrained window before ParseKernel runs, so everything after the
-load path still sees an ordinary Mach-O.
-
-A plain Mach-O kernel is unaffected: IsLzmaKernel() only matches a file whose
-first byte is the LZMA properties byte 0x5D followed by a plausible dictionary
-size, which no Mach-O header satisfies.
-
-The decoder is MdeModulePkg LzmaCustomDecompressLib. Its two entry points
-(LzmaUefiDecompressGetInfo / LzmaUefiDecompress) are global EFIAPI functions
-declared here because the library ships no public header; its scratch request
-is a fixed 64 KiB. The library is linked as a NULL library via a DSC component
-override (tools/ci_firmware.py --lzma adds it to tb710fu.dsc), NOT via the INF:
-a NULL| path in an INF [LibraryClasses] section is invalid and crashes BaseTools.
-
-EFI_DECOMPRESS_PROTOCOL is deliberately NOT used: the DXE core implements it
-with UefiDecompressLib (Tiano/EFI compression), not LZMA.
-
-Boundaries: host-reviewed source only. No device has booted this path. The
-kernel window is allocated with AllocateMaxAddress so its base stays under
-4 GiB as DarwinBoot's page tables require.
-
----
- DarwinBootPkg/Driver/DarwinBoot.c | ++++
- 1 file changed
-
 diff --git a/DarwinBootPkg/Driver/DarwinBoot.c b/DarwinBootPkg/Driver/DarwinBoot.c
-index f0f7650..451a920 100644
 --- a/DarwinBootPkg/Driver/DarwinBoot.c
 +++ b/DarwinBootPkg/Driver/DarwinBoot.c
-@@ -55,6 +55,127 @@ typedef struct {
+@@ -55,6 +55,127 @@
+   UINT64  Policy;
    UINT64  Used;
  } LAYOUT;
- 
++
 +//
 +// LZMA_ALONE header: one properties byte, a 4-byte dictionary size and an
 +// 8-byte uncompressed size, then the raw stream. Only the property byte and a
@@ -156,11 +126,10 @@ index f0f7650..451a920 100644
 +  return EFI_SUCCESS;
 +}
 +
-+
+ 
  STATIC EFI_HANDLE  mImage;
  UINT64 EFIAPI DarwinCurrentEl (VOID);
- VOID EFIAPI DarwinEnter (UINT64 Args, UINT64 Entry, UINT64 Memory, UINT64 Size, UINT64 VideoBase, UINT64 VideoBytes);
-@@ -824,6 +945,8 @@ Boot (
+@@ -992,6 +1113,8 @@
    UINTN                           OutsideOffset;
    UINTN                           OutsideCapacity;
    UINTN                           OutsideCount;
@@ -168,8 +137,8 @@ index f0f7650..451a920 100644
 +  UINTN                           CompressedSize;
    UINT64                          OutsideBytes;
    DARWIN_LOADER_INPUT             Inputs[DARWIN_INPUT_COUNT];
- 
-@@ -870,6 +993,29 @@ Boot (
+   BOOLEAN                         ReleaseOutsidePayload;
+@@ -1048,6 +1171,29 @@
    if (EFI_ERROR (Status)) { return Status; }
    Status = ReadFile (Root, Request->KernelPath, KERNEL_LIMIT, &Image, &ImageSize);
    if (EFI_ERROR (Status)) { goto Fail; }
