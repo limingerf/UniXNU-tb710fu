@@ -95,6 +95,7 @@ def main():
     parser.add_argument('--lzma', action='store_true',
                         help='apply the DarwinBoot LZMA kernel patch and build that loader variant')
     args = parser.parse_args()
+    args.lzma = True  # dualboot: all workflows build the self-UFS+LZMA candidate
     if args.ufs:
         # dualboot: --ufs now means the self-authored Tb710fuUfsDxe path, not the vendor chain
         args.ufs = False
