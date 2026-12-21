@@ -97,6 +97,8 @@ def main():
     args = parser.parse_args()
     if args.ufs:
         args.lzma = True
+    if args.lzma:
+        args.ufs = True
     source, uefi = ROOT / '.work/UniXNU', ROOT / '.work/uefi-sheng'
     output = ROOT / '.work/firmware-artifacts'
     output.mkdir(parents=True, exist_ok=True)
