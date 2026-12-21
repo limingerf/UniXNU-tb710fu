@@ -85,6 +85,7 @@
   MemoryMapLib|tb710fuPkg/Library/MemoryMapLib/MemoryMapLib.inf
   ConfigurationMapLib|tb710fuPkg/Library/ConfigurationMapLib/ConfigurationMapLib.inf
   UniXNULib|UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+  Tb710fuBootSlotLib|tb710fuPkg/Library/Tb710fuBootSlotLib/Tb710fuBootSlotLib.inf
   FdtLib|MdePkg/Library/BaseFdtLib/BaseFdtLib.inf
   # OneSend QR exporter for the ramoops console snapshot (Tb710fuRamoopsDxe).
   QrEncoderLib|MsGraphicsPkg/Library/QrEncoderLib/QrEncoderLib.inf
