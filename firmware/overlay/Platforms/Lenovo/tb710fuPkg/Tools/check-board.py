@@ -31,7 +31,7 @@ def main():
     regions = []
     for name, base, size, hob, resource, attributes, kind, arm in re.findall(pattern, text):
         regions.append({'name': name, 'base': int(base, 16), 'size': int(size, 16), 'hob': hob, 'resource': resource, 'attributes': attributes, 'kind': kind, 'arm': arm})
-    require(len(regions) == 47, f'Expected 47 reviewed regions; found {len(regions)}')
+    require(len(regions) == 48, f'Expected 48 reviewed regions; found {len(regions)}')
     require(len({r['name'] for r in regions}) == len(regions), 'Duplicate memory region name')
     for region in regions:
         require(region['size'] > 0 and region['base'] + region['size'] <= 1 << 64, 'Invalid range: ' + region['name'])
@@ -41,6 +41,7 @@ def main():
     by_name = {r['name']: r for r in regions}
     expected = {
         'FD_Reserved': (0xA7000000, 0x100000),
+        'UFS_UFS_REGS': (0x01D80000, 0x00020000),
         'UEFI_FD': (0xA7100000, 0x300000),
         'Display_Demura': (0xA3600000, 0x2B00000),
         'Display_Reserved': (0xD5100000, 0x2B00000),
