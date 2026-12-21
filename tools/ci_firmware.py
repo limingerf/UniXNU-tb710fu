@@ -95,10 +95,6 @@ def main():
     parser.add_argument('--lzma', action='store_true',
                         help='apply the DarwinBoot LZMA kernel patch and build that loader variant')
     args = parser.parse_args()
-    if args.ufs:
-        args.lzma = True
-    if args.lzma:
-        args.ufs = True
     source, uefi = ROOT / '.work/UniXNU', ROOT / '.work/uefi-sheng'
     output = ROOT / '.work/firmware-artifacts'
     output.mkdir(parents=True, exist_ok=True)
