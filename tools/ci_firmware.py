@@ -51,7 +51,7 @@ def firmware_patches(directory):
             raise SystemExit('Unrouted firmware patch: ' + path.name)
         groups[parts[1]].append(path)
     # The firmware receipt makes claims about these specific board changes.
-    for target, required in (('unixnu', {'0003', '0005'}), ('simplefb', {'0001'}),
+    for target, required in (('unixnu', {'0003'}), ('simplefb', {'0001'}),
                              ('darwinboot', {'0002'})):
         numbers = [p.name[:4] for p in groups[target]]
         if missing := required.difference(numbers):

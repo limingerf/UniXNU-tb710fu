@@ -11,7 +11,7 @@ Use `NNNN-target-description.patch` names. The target selects the checkout.
 
 | Target | Checkout | Patches | Variants |
 | --- | --- | --- | --- |
-| `unixnu` | UniXNU | 0003 adds Tools, 0005 skips the second menu | All |
+| `unixnu` | UniXNU | 0003 adds Tools (0005 skip-menu disabled: no other menu exists) | All |
 | `simplefb` | uefi-sheng | 0001 validates the framebuffer | All |
 | `darwinboot` | UniXNU/drivers/DarwinBoot | 0002 adds LZMA, 0004 marks handoff stages | LZMA |
 
