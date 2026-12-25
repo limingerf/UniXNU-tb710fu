@@ -81,9 +81,16 @@ def prepare_darwinboot(source, output):
         command(['git', '-C', source, 'submodule', 'update', '--init', '--depth', '1',
                  '--', 'drivers/DarwinBoot'], ROOT, output / 'darwinboot-submodule.log')
     # 12GB experiment: newer DarwinBoot with dynamic high-bank windows support.
-    command(['git', '-C', tree, 'fetch', '--depth', '1', 'https://github.com/UniXNU/DarwinBoot.git', '28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d'], ROOT, output / 'darwinboot-submodule.log')
-    command(['git', '-C', tree, 'checkout', '--detach', 'FETCH_HEAD'], ROOT, output / 'darwinboot-submodule.log')
-    check_revision(tree, '28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d')
+    pinned = '28bf7aead2e1aa5db8433c58db5d3c9bad8bc71d'
+    try:
+        current = subprocess.check_output(['git', '-C', str(tree), 'rev-parse', 'HEAD'], text=True).strip()
+    except subprocess.CalledProcessError:
+        current = ''
+    # The checkout is already at the pinned revision: avoid a network fetch.
+    if current != pinned:
+        command(['git', '-C', tree, 'fetch', '--depth', '1', 'https://github.com/UniXNU/DarwinBoot.git', pinned], ROOT, output / 'darwinboot-submodule.log')
+        command(['git', '-C', tree, 'checkout', '--detach', 'FETCH_HEAD'], ROOT, output / 'darwinboot-submodule.log')
+    check_revision(tree, pinned)
     return tree
 
 
