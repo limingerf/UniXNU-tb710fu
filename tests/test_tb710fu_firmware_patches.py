@@ -37,12 +37,12 @@ class FirmwarePatchTests(unittest.TestCase):
                     self.assertEqual(argv[:2], ['git', '-C'])
                     self.assertEqual(argv[3:6], ['apply', '--verbose', '--check'])
                     groups[argv[2]] = [p.name[:4] for p in argv[6:]]
-                expected = {source: ['0003', '0005'], uefi: ['0001']}
-                if '--lzma' in flags:
-                    expected[darwin] = ['0002', '0004']
-                    prepare.assert_called_once()
-                else:
-                    prepare.assert_not_called()
+                # The dualboot path always builds LZMA (0004 was dropped and
+                # 0005 is moved out to patches-disabled), so every invocation
+                # stages the DarwinBoot patch.
+                expected = {source: ['0003', '0006', '0007'], uefi: ['0001'],
+                            darwin: ['0002']}
+                prepare.assert_called_once()
                 self.assertEqual(groups, expected)
 
     def test_unrecognized_target_fails(self):
@@ -51,8 +51,8 @@ class FirmwarePatchTests(unittest.TestCase):
             firmware.firmware_patches(self.directory)
 
     def test_missing_patch_fails(self):
-        (self.directory / '0005-unixnu-skip-second-menu.patch').unlink()
-        with self.assertRaisesRegex(SystemExit, 'Missing unixnu.*0005'):
+        (self.directory / '0003-unixnu-menu-tools.patch').unlink()
+        with self.assertRaisesRegex(SystemExit, 'Missing unixnu.*0003'):
             firmware.firmware_patches(self.directory)
 
     def test_duplicate_fails(self):
