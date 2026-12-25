@@ -5,21 +5,22 @@
     "commit": "0c1bac3d51a3009dca1708b15a5198f4b43d057a"
   },
   "os_profile": "macos-27.3-26C5035r",
-  "uefi": {
-    "repository": "UniXNU/uefi-sheng",
-    "commit": "66421cb7bb5694843aec8de1ca3d1de4c20cca38",
-    "board_reference": "bmk-keyeast/UniXNU-tb710fu@23235249d71604f8a6f743680ef8fd1003fe7189"
-  },
   "xnu_commit": "ac9718fb1af618d5ce8678d0dc6e8a58f252216f",
   "kernelcache_sha256": "d1003b5143ffd88439b4d45b6017f587171cfe6855660bed05370a2ea5db9fe9",
   "xnu_prelink": {
     "repository": "UniXNU/XnuPrelink",
-    "commit": "440589b0c31625f17edf363e24b3c82c51c70bb9",
-    "reason": "Use the pinned official framework gitlink with macOS fileset symbol-name matching instead of the stale component catalog revision"
+    "commit": "c9082c97af3e5445dbce5e1739d24dfa225c0042",
+    "reason": "Paired with 0029-tb710fu-native-rodata-segment.patch for inner __NATIVE_RODATA load command and macOS fileset symbol-name matching"
   },
   "darwin_boot": {
     "repository": "UniXNU/DarwinBoot",
     "commit": "5243c68ec332a227fe3680cd5da6d5a0e127035c"
+  },
+  "native_metal": {
+    "repository": "UniXNU/NativeMetal",
+    "commit": "7b8620cbd28a257d87d67d1ce3298dd4ad7f8911",
+    "branch": "main",
+    "submodule_path": "external/NativeMetal"
   },
   "hardware_reference": {
     "repository": "SpendyYT/tb710fu-linux",

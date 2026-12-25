@@ -1,0 +1,35 @@
+# TB710FU L1.5 macOS Platform, Scheduler, Memory, and Code-Signing XNU Patch Series.
+# Applied strictly after patches/xnu/core/series and before patches/xnu/gpu-abi/series.
+# Gate: unlocked only when dev-gate1-clean-boot is satisfied.
+0010-tb710fu-macos27-services.patch
+0012-tb710fu-lockdown-mode-state-public.patch
+0013-tb710fu-macos-desiredvnodes.patch
+0015-tb710fu-watchdogd-critical-exit.patch
+0016-tb710fu-kev-post-large-mbuf.patch
+0017-tb710fu-vmm-present-proc-filter.patch
+0018-tb710fu-macos-pageout-balance.patch
+0019-tb710fu-macos-idle-compressor.patch
+0020-tb710fu-memorystatus-clean-warn.patch
+0021-tb710fu-adhoc-library-validation.patch
+0022-tb710fu-audio-hal-mount.patch
+0023-tb710fu-amp-edge-scheduler.patch
+0025-tb710fu-platform-sleep.patch
+0026-tb710fu-necp-allow-local-network.patch
+0027-tb710fu-macos-compressor-swap.patch
+0028-tb710fu-psci-idle-hooks.patch
+0030-tb710fu-4cluster-topology.patch
+0031-tb710fu-cshash-signed-text-revalidation.patch
+0032-tb710fu-cshash-compressed-text-revalidation.patch
+0033-tb710fu-cshash-timebase-fixup-revalidation.patch
+0034-tb710fu-arm64-bcm2837-16k-option.patch
+0035-tb710fu-arm64-hotpath-cache-idle.patch
+0036-tb710fu-arm64-ui-critical-tg-ageout.patch
+0037-tb710fu-arm64-memorystatus-idle-warn.patch
+0038-tb710fu-sysctl-cache-crypto.patch
+0039-tb710fu-edge-prime-rebalance.patch
+0040-tb710fu-vm-pressure-and-16k-compactor.patch
+0041-tb710fu-desktop-reaper-and-16k-idle-comp.patch
+0042-tb710fu-shared-region-nest-default-auth.patch
+0043-tb710fu-8gb-wired-budget.patch
+0044-tb710fu-outside-memory-4g-cluster.patch
+0045-tb710fu-csops-entitlements-teamid.patch

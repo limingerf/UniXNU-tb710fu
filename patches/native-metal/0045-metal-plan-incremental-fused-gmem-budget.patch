@@ -1,0 +1,549 @@
+Subject: [TB710FU] Use O(N) incremental IB budget accumulator in fuse_gmem_render_passes
+
+Avoid O(K * N) rescanning of accumulated fused render-pass bodies and repeated
+FxHashSet resets across chained GMEM fusions (measured ~40% of CommandPlan
+prepare time on MCPE 16-chunk workloads).
+
+Origin-Commit: d3e08794c05c207106bf0d8666fc8c031d2db595
+Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
+
+Use the upstream Inline and Cached pipeline representations for shader
+and extension BO accounting. Keep per-op counters in the accumulator.
+
+--- a/rust/metal-plan/src/batch_builder.rs
++++ b/rust/metal-plan/src/batch_builder.rs
+@@ -10694,226 +10694,289 @@
+ /// `ensure_budget` upper bounds. Because every component is `>=` actual emitted words/BOs/relocs,
+ /// any fusion accepted here is guaranteed to fit inside `pm4-a740` GMEM without overflowing to
+ /// Sysmem or failing with `NM_EMIT_ERR_OUT_OF_CAPACITY`.
+-#[allow(clippy::too_many_arguments)]
+-fn estimate_fused_gmem_ib_budget(
+-    desc: &RenderPassDescriptor,
+-    arenas: &PlanArenas,
+-    body_ops: &[PlannedOp],
+-    extra_ops: &[PlannedOp],
+-    seam_count: u64,
+-    fused_pass_ids: &[u32],
+-    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
+-    bin_w: u32,
+-    bin_h: u32,
+-    chip_id: u32,
+-    bos: &mut crate::FxHashSet<u64>,
+-) -> (u64, u64, usize, u32) {
+-    // Fixed emit_gmem_tile_begin (35) + emit_gmem_tile_end_mrt (12) = 47 dwords (+17 headroom).
+-    let mut tile_ctrl_words: u64 = 64;
+-    if !bos.is_empty() {
+-        bos.clear();
+-    }
+-    let mut relocs: u32 = 0;
++/// Incremental per-op body accumulator for `fuse_gmem_render_passes`, avoiding O(K * N) rescans
++/// of the growing fused body when chaining K consecutive GMEM render passes.
++#[derive(Clone, Copy, Default)]
++struct FusedBodyBudgetScalars {
++    body_words: u64,
++    relocs: u32,
++    reset_ds: bool,
++    reset_blend: bool,
++    reset_bias: bool,
++    reset_prefetch: bool,
++    any_vp: bool,
++    vp0_before_first_draw: bool,
++    seen_first_draw: bool,
++}
+ 
+-    for att in &desc.color_attachments {
+-        if att.texture.id == 0 {
+-            continue;
+-        }
+-        bos.insert(att.texture.id);
+-        relocs = relocs.saturating_add(1);
+-        if att.load_action != LoadAction::DontCare {
+-            tile_ctrl_words += 28;
+-        }
+-        if matches!(
+-            att.store_action,
+-            StoreAction::Store | StoreAction::StoreAndMultisampleResolve
+-        ) {
+-            tile_ctrl_words += 28;
+-        }
+-        if matches!(
+-            att.store_action,
+-            StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
+-        ) {
+-            tile_ctrl_words += 64;
+-            if let Some(rt) = att.resolve_texture {
+-                bos.insert(rt.id);
+-                relocs = relocs.saturating_add(1);
+-            }
+-        }
+-    }
+-    if let Some(ds) = desc.depth_stencil_attachment {
+-        if ds.load_action != LoadAction::DontCare {
+-            tile_ctrl_words += 28;
+-        }
+-        if ds.store_action == StoreAction::Store {
+-            tile_ctrl_words += 28;
+-        }
+-        // Conservative stencil plane allowance (covers D32S8 load+store when both aspects active).
+-        if (desc.stencil_flags & native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
+-            let s_load = (desc.stencil_flags >> native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT) & 0x3;
+-            let s_store = (desc.stencil_flags >> native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT) & 0x3;
+-            if s_load != LoadAction::DontCare as u32 {
+-                tile_ctrl_words += 28;
+-            }
+-            if s_store == StoreAction::Store as u32 {
+-                tile_ctrl_words += 28;
+-            }
+-        } else {
+-            tile_ctrl_words += 56;
+-        }
+-        bos.insert(ds.texture.id);
+-        relocs = relocs.saturating_add(1);
+-    }
+-
+-    let mut body_words: u64 = seam_count.saturating_mul(116); // emit_metal_default_dynamic_state (63 dwords + headroom)
+-    let mut reset_ds = false;
+-    let mut reset_blend = false;
+-    let mut reset_bias = false;
+-    let mut reset_prefetch = false;
+-    let mut any_vp = false;
+-    let mut vp0_before_first_draw = false;
+-    let mut seen_first_draw = false;
+-    let mut account_op = |op: &PlannedOp, in_first_span: bool| {
++impl FusedBodyBudgetScalars {
++    #[inline]
++    fn account_op(&mut self, op: &PlannedOp, arenas: &PlanArenas, bos: &mut crate::FxHashSet<u64>, in_first_span: bool) {
+         match op {
+             PlannedOp::BindRenderPipeline { pipeline } => {
+                 let (vs_id, fs_id, ext2_bos) = match &arenas.render_pipelines[*pipeline as usize] {
+                     PlannedRenderPipelineEntry::Inline(idx) => {
+                         let rp = &arenas.inline_render_pipelines[*idx as usize];
+                         (
+                             rp.pso.vs_shader.id,
+                             rp.pso.fs_shader.id,
+                             rp.ext2_bos.of(&arenas.tokens),
+                         )
+                     }
+                     PlannedRenderPipelineEntry::Cached { prebuilt, .. } => (
+                         prebuilt.pso.vs_shader.id,
+                         prebuilt.pso.fs_shader.id,
+                         prebuilt.ext2_bos.as_slice(),
+                     ),
+                 };
+-                body_words = body_words.saturating_add(380);
++                self.body_words = self.body_words.saturating_add(380);
+                 bos.insert(vs_id);
+                 bos.insert(fs_id);
+-                relocs = relocs.saturating_add(2);
++                self.relocs = self.relocs.saturating_add(2);
+                 for tok in ext2_bos {
+                     if tok.id != 0 {
+                         bos.insert(tok.id);
+-                        relocs = relocs.saturating_add(1);
++                        self.relocs = self.relocs.saturating_add(1);
+                     }
+                 }
+             }
+             PlannedOp::SetViewportScissor { viewport_index, .. } => {
+-                body_words = body_words.saturating_add(44);
+-                any_vp = true;
+-                if in_first_span && !seen_first_draw && *viewport_index == 0 {
+-                    vp0_before_first_draw = true;
++                self.body_words = self.body_words.saturating_add(44);
++                self.any_vp = true;
++                if in_first_span && !self.seen_first_draw && *viewport_index == 0 {
++                    self.vp0_before_first_draw = true;
+                 }
+             }
+             PlannedOp::SetViewportsScissors { entries } => {
+-                body_words = body_words.saturating_add(28u64 * (entries.len() as u64) + 16);
+-                any_vp = true;
++                self.body_words = self.body_words.saturating_add(28u64 * (entries.len() as u64) + 16);
++                self.any_vp = true;
+                 if in_first_span
+-                    && !seen_first_draw
++                    && !self.seen_first_draw
+                     && entries.of(&arenas.viewports).iter().any(|&(_, _, idx, _)| idx == 0)
+                 {
+-                    vp0_before_first_draw = true;
++                    self.vp0_before_first_draw = true;
+                 }
+             }
+             PlannedOp::SetVertexBuffers { bindings, .. } => {
+-                body_words = body_words.saturating_add(200);
++                self.body_words = self.body_words.saturating_add(200);
+                 for b in bindings.of(&arenas.vb_bindings) {
+                     bos.insert(b.buffer.id);
+-                    relocs = relocs.saturating_add(1);
++                    self.relocs = self.relocs.saturating_add(1);
+                 }
+             }
+             PlannedOp::SetDepthStencilState { .. } => {
+-                body_words = body_words.saturating_add(24);
+-                reset_ds = true;
++                self.body_words = self.body_words.saturating_add(24);
++                self.reset_ds = true;
+             }
+             PlannedOp::SetDepthBias { .. } => {
+-                body_words = body_words.saturating_add(16);
+-                reset_bias = true;
++                self.body_words = self.body_words.saturating_add(16);
++                self.reset_bias = true;
+             }
+             PlannedOp::SetVisibilityResult { .. } => {}
+             PlannedOp::SetBlendColor { .. } => {
+-                body_words = body_words.saturating_add(8);
+-                reset_blend = true;
++                self.body_words = self.body_words.saturating_add(8);
++                self.reset_blend = true;
+             }
+             PlannedOp::SetGraphicsConstants { bytes, .. } => {
+                 let vec4s = (bytes.len() as u64 + 15) / 16;
+-                body_words = body_words.saturating_add(8 + vec4s * 4);
++                self.body_words = self.body_words.saturating_add(8 + vec4s * 4);
+             }
+             PlannedOp::SetGraphicsConstantsIndirect { buffer, .. } => {
+-                body_words = body_words.saturating_add(8);
++                self.body_words = self.body_words.saturating_add(8);
+                 bos.insert(buffer.id);
+-                relocs = relocs.saturating_add(1);
++                self.relocs = self.relocs.saturating_add(1);
+             }
+             PlannedOp::SetGraphicsBindless {
+                 pool,
+                 referenced_resources,
+                 ..
+             } => {
+-                body_words = body_words.saturating_add(8);
++                self.body_words = self.body_words.saturating_add(8);
+                 bos.insert(pool.id);
+-                relocs = relocs.saturating_add(1);
++                self.relocs = self.relocs.saturating_add(1);
+                 for &(tok, _) in referenced_resources.of(&arenas.resource_refs) {
+                     bos.insert(tok.id);
+-                    relocs = relocs.saturating_add(1);
++                    self.relocs = self.relocs.saturating_add(1);
+                 }
+             }
+             PlannedOp::SetShaderUbo { buffer, .. } => {
+-                body_words = body_words.saturating_add(8);
++                self.body_words = self.body_words.saturating_add(8);
+                 if buffer.id != 0 {
+                     bos.insert(buffer.id);
+-                    relocs = relocs.saturating_add(1);
++                    self.relocs = self.relocs.saturating_add(1);
+                 }
+             }
+             PlannedOp::SetFsPrefetch { .. } => {
+-                body_words = body_words.saturating_add(16);
+-                reset_prefetch = true;
++                self.body_words = self.body_words.saturating_add(16);
++                self.reset_prefetch = true;
+             }
+             PlannedOp::GmemDsClearSeam { .. } => {
+-                body_words = body_words.saturating_add(48);
++                self.body_words = self.body_words.saturating_add(48);
+             }
+             PlannedOp::DrawPrimitives { .. } => {
+-                body_words = body_words.saturating_add(24);
+-                seen_first_draw = true;
++                self.body_words = self.body_words.saturating_add(24);
++                self.seen_first_draw = true;
+             }
+             PlannedOp::DrawIndexedPrimitives { index_buffer, .. } => {
+-                body_words = body_words.saturating_add(32);
++                self.body_words = self.body_words.saturating_add(32);
+                 bos.insert(index_buffer.id);
+-                relocs = relocs.saturating_add(1);
+-                seen_first_draw = true;
++                self.relocs = self.relocs.saturating_add(1);
++                self.seen_first_draw = true;
+             }
+             PlannedOp::DrawPrimitivesIndirect {
+                 indirect_buffer, ..
+             } => {
+-                body_words = body_words.saturating_add(18);
++                self.body_words = self.body_words.saturating_add(18);
+                 bos.insert(indirect_buffer.id);
+-                relocs = relocs.saturating_add(1);
+-                seen_first_draw = true;
++                self.relocs = self.relocs.saturating_add(1);
++                self.seen_first_draw = true;
+             }
+             PlannedOp::DrawIndexedPrimitivesIndirect {
+                 index_buffer,
+                 indirect_buffer,
+                 ..
+             } => {
+-                body_words = body_words.saturating_add(24);
++                self.body_words = self.body_words.saturating_add(24);
+                 bos.insert(index_buffer.id);
+                 bos.insert(indirect_buffer.id);
+-                relocs = relocs.saturating_add(2);
+-                seen_first_draw = true;
++                self.relocs = self.relocs.saturating_add(2);
++                self.seen_first_draw = true;
+             }
+             _ => {
+-                body_words = body_words.saturating_add(16);
++                self.body_words = self.body_words.saturating_add(16);
+             }
+         }
+-    };
++    }
++
++    #[inline]
++    fn finish_with_desc(
++        &self,
++        desc: &RenderPassDescriptor,
++        seam_count: u64,
++        bin_w: u32,
++        bin_h: u32,
++        chip_id: u32,
++        bos: &crate::FxHashSet<u64>,
++    ) -> (u64, u64, usize, u32) {
++        let mut tile_ctrl_words: u64 = 64;
++        let mut att_relocs: u32 = 0;
++        let mut extra_bos: usize = 0;
++        let mut att_seen = [0u64; 18];
++        let mut att_seen_len = 0usize;
++        let mut count_bo = |id: u64| {
++            if !bos.contains(&id) && !att_seen[..att_seen_len].contains(&id) {
++                if att_seen_len < att_seen.len() {
++                    att_seen[att_seen_len] = id;
++                    att_seen_len += 1;
++                }
++                extra_bos += 1;
++            }
++        };
++
++        for att in &desc.color_attachments {
++            if att.texture.id == 0 {
++                continue;
++            }
++            count_bo(att.texture.id);
++            att_relocs = att_relocs.saturating_add(1);
++            if att.load_action != LoadAction::DontCare {
++                tile_ctrl_words += 28;
++            }
++            if matches!(
++                att.store_action,
++                StoreAction::Store | StoreAction::StoreAndMultisampleResolve
++            ) {
++                tile_ctrl_words += 28;
++            }
++            if matches!(
++                att.store_action,
++                StoreAction::MultisampleResolve | StoreAction::StoreAndMultisampleResolve
++            ) {
++                tile_ctrl_words += 64;
++                if let Some(rt) = att.resolve_texture {
++                    count_bo(rt.id);
++                    att_relocs = att_relocs.saturating_add(1);
++                }
++            }
++        }
++        if let Some(ds) = desc.depth_stencil_attachment {
++            if ds.load_action != LoadAction::DontCare {
++                tile_ctrl_words += 28;
++            }
++            if ds.store_action == StoreAction::Store {
++                tile_ctrl_words += 28;
++            }
++            if (desc.stencil_flags & native_metal_schema::attachment_flags::HAS_STENCIL_ACTIONS) != 0 {
++                let s_load = (desc.stencil_flags >> native_metal_schema::attachment_flags::STENCIL_LOAD_SHIFT) & 0x3;
++                let s_store = (desc.stencil_flags >> native_metal_schema::attachment_flags::STENCIL_STORE_SHIFT) & 0x3;
++                if s_load != LoadAction::DontCare as u32 {
++                    tile_ctrl_words += 28;
++                }
++                if s_store == StoreAction::Store as u32 {
++                    tile_ctrl_words += 28;
++                }
++            } else {
++                tile_ctrl_words += 56;
++            }
++            count_bo(ds.texture.id);
++            att_relocs = att_relocs.saturating_add(1);
++        }
++
++        let body_words = self.body_words.saturating_add(seam_count.saturating_mul(116));
++        let relocs = self.relocs.saturating_add(att_relocs);
++        let tile_x = u64::from(desc.render_width.div_ceil(bin_w.max(1)));
++        let tile_y = u64::from(desc.render_height.div_ceil(bin_h.max(1)));
++        let total_tiles = tile_x.saturating_mul(tile_y);
++        let tile_reset_words = (if self.reset_ds { 12u64 } else { 0 })
++            + (if self.reset_blend { 5u64 } else { 0 })
++            + (if self.reset_bias { 10u64 } else { 0 })
++            + (if self.any_vp && !self.vp0_before_first_draw { 30u64 } else { 0 })
++            + (if self.reset_prefetch { 2u64 } else { 0 });
++        let use_ib2 = chip_id == native_metal_schema::ADRENO750_CHIP_ID
++            && total_tiles > 1
++            && body_words > 8
++            && body_words <= 0xF_FFFF;
++        let total_dwords = if use_ib2 {
++            let per_tile = tile_ctrl_words.saturating_add(16);
++            640u64
++                .saturating_add(total_tiles.saturating_mul(per_tile))
++                .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
++                .saturating_add(body_words.saturating_mul(2))
++                .saturating_add(256u64)
++        } else {
++            let per_tile = tile_ctrl_words.saturating_add(body_words);
++            640u64
++                .saturating_add(total_tiles.saturating_mul(per_tile))
++                .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
++                .saturating_add(134u64)
++        };
++        (body_words, total_dwords, bos.len() + extra_bos, relocs)
++    }
++}
++
++#[allow(clippy::too_many_arguments, dead_code)]
++fn estimate_fused_gmem_ib_budget(
++    desc: &RenderPassDescriptor,
++    arenas: &PlanArenas,
++    body_ops: &[PlannedOp],
++    extra_ops: &[PlannedOp],
++    seam_count: u64,
++    fused_pass_ids: &[u32],
++    pass_use_resources: &BTreeMap<u32, Vec<(NmResourceToken, u32)>>,
++    bin_w: u32,
++    bin_h: u32,
++    chip_id: u32,
++    bos: &mut crate::FxHashSet<u64>,
++) -> (u64, u64, usize, u32) {
++    if !bos.is_empty() {
++        bos.clear();
++    }
++    let mut acc = FusedBodyBudgetScalars::default();
+     for op in body_ops {
+-        account_op(op, true);
++        acc.account_op(op, arenas, bos, true);
+     }
+     for op in extra_ops {
+-        account_op(op, body_ops.is_empty());
++        acc.account_op(op, arenas, bos, body_ops.is_empty());
+     }
+     for pid in fused_pass_ids {
+         if let Some(used) = pass_use_resources.get(pid) {
+@@ -10922,36 +10985,7 @@
+             }
+         }
+     }
+-
+-    let tile_x = u64::from(desc.render_width.div_ceil(bin_w.max(1)));
+-    let tile_y = u64::from(desc.render_height.div_ceil(bin_h.max(1)));
+-    let total_tiles = tile_x.saturating_mul(tile_y);
+-    let tile_reset_words = (if reset_ds { 12u64 } else { 0 })
+-        + (if reset_blend { 5u64 } else { 0 })
+-        + (if reset_bias { 10u64 } else { 0 })
+-        + (if any_vp && !vp0_before_first_draw { 30u64 } else { 0 })
+-        + (if reset_prefetch { 2u64 } else { 0 });
+-    // On Adreno 750, pm4-a740 outlines multi-tile GMEM draw bodies once into an intra-BO IB2
+-    // (4 dwords per tile in IB1 + body_words once, plus headroom for SDS/binning).
+-    let use_ib2 = chip_id == native_metal_schema::ADRENO750_CHIP_ID
+-        && total_tiles > 1
+-        && body_words > 8
+-        && body_words <= 0xF_FFFF;
+-    let total_dwords = if use_ib2 {
+-        let per_tile = tile_ctrl_words.saturating_add(16);
+-        640u64
+-            .saturating_add(total_tiles.saturating_mul(per_tile))
+-            .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
+-            .saturating_add(body_words.saturating_mul(2))
+-            .saturating_add(256u64)
+-    } else {
+-        let per_tile = tile_ctrl_words.saturating_add(body_words);
+-        640u64
+-            .saturating_add(total_tiles.saturating_mul(per_tile))
+-            .saturating_add(total_tiles.saturating_sub(1).saturating_mul(tile_reset_words))
+-            .saturating_add(134u64)
+-    };
+-    (body_words, total_dwords, bos.len(), relocs)
++    acc.finish_with_desc(desc, seam_count, bin_w, bin_h, chip_id, bos)
+ }
+ 
+ #[allow(clippy::too_many_arguments)]
+@@ -11386,6 +11420,8 @@
+         fused_pass_ids.clear();
+         fused_pass_ids.push(pid1);
+         let mut cur_end = end1;
++        let mut inc_budget_ready = false;
++        let mut inc_budget = FusedBodyBudgetScalars::default();
+ 
+         // Greedily fuse immediately adjacent legal GMEM passes (P1 + P2 + P3 ...) with ZERO
+         // intervening operations between EndPass(a) and BeginPass(b).
+@@ -11542,21 +11578,39 @@
+ 
+             // #250.1: Enforce conservative tile-multiplied IB dword + BO + reloc upper-bound
+             // guard BEFORE accepting fusion so planner fusion NEVER overflows emitter IB limits!
++            // Incremental O(N) accumulation avoids O(K * N) rescanning of `out[body_start..]`.
++            if !inc_budget_ready {
++                budget_bos.clear();
++                inc_budget = FusedBodyBudgetScalars::default();
++                for op in &out[body_start..] {
++                    inc_budget.account_op(op, arenas, &mut budget_bos, true);
++                }
++                if let Some(used) = pass_use_resources.get(&pid1) {
++                    for &(tok, _) in used {
++                        budget_bos.insert(tok.id);
++                    }
++                }
++                inc_budget_ready = true;
++            }
++            let p2_in_first_span = out.len() == body_start;
++            let pre_p2_seen_first_draw = inc_budget.seen_first_draw;
++            for op in p2_body {
++                inc_budget.account_op(op, arenas, &mut budget_bos, p2_in_first_span);
++            }
++            if let Some(used) = pass_use_resources.get(&pid2) {
++                for &(tok, _) in used {
++                    budget_bos.insert(tok.id);
++                }
++            }
+             fused_pass_ids.push(pid2);
+-            let (cand_body_dw, cand_total_dw, cand_bos, cand_relocs) =
+-                estimate_fused_gmem_ib_budget(
+-                    &next_merged,
+-                    arenas,
+-                    &out[body_start..],
+-                    p2_body,
+-                    1,
+-                    &fused_pass_ids,
+-                    pass_use_resources,
+-                    bin_w,
+-                    bin_h,
+-                    chip_id,
+-                    &mut budget_bos,
+-                );
++            let (cand_body_dw, cand_total_dw, cand_bos, cand_relocs) = inc_budget.finish_with_desc(
++                &next_merged,
++                1,
++                bin_w,
++                bin_h,
++                chip_id,
++                &budget_bos,
++            );
+             if cand_body_dw > u64::from(max_ib_dwords.saturating_sub(16))
+                 || cand_total_dw > u64::from(max_ib_dwords)
+                 || cand_bos > max_ib_bo_refs as usize
+@@ -11614,6 +11668,19 @@
+             out.push(PlannedOp::SetFsPrefetch {
+                 payload: NmFsPrefetchPayload::default(),
+             });
++            // Account for the newly pushed seam reset ops (matching the original full-body scan).
++            if seam_ds_clear.is_some() {
++                inc_budget.body_words = inc_budget.body_words.saturating_add(48);
++            }
++            inc_budget.body_words = inc_budget.body_words.saturating_add(24 + 8 + 16 + 44 + 16);
++            inc_budget.reset_ds = true;
++            inc_budget.reset_blend = true;
++            inc_budget.reset_bias = true;
++            inc_budget.any_vp = true;
++            if !pre_p2_seen_first_draw {
++                inc_budget.vp0_before_first_draw = true;
++            }
++            inc_budget.reset_prefetch = true;
+             out.extend_from_slice(p2_body);
+             // Preserve P2's useResource:/useHeap: declarations on the fused pass (pid1).
+             if let Some(p2_used) = pass_use_resources.remove(&pid2) {

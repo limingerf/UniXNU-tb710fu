@@ -30,9 +30,17 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
         with:
           python-version: '3.13'
+      - name: Initialize and checkout locked XnuPrelink revision
+        run: |
+          set -euo pipefail
+          git -C .work/UniXNU submodule update --init --depth 1 -- kits/XnuPrelink
+          revision=$(python3 -c 'import json; print(json.load(open("upstream.lock.json"))["xnu_prelink"]["commit"])')
+          git -C .work/UniXNU/kits/XnuPrelink fetch --unshallow origin main || true
+          git -C .work/UniXNU/kits/XnuPrelink checkout -q "$revision"
+          git -C .work/UniXNU update-index --cacheinfo "160000,$revision,kits/XnuPrelink"
       - name: Validate and import the exact native artifact, then prelink
         env:
           GITHUB_TOKEN: ${{ github.token }}

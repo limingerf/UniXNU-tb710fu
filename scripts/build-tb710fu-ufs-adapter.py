@@ -21,6 +21,10 @@ PATCHES = (
     # 4 MiB APFS transfer limits, 10s/15s SCSI timeouts, and tb710fu-root-partition.
     ROOT / 'patches/ufs/0013-tb710fu-sm8650-ufs4-irq-zerocopy.patch',
     ROOT / 'patches/ufs/0014-tb710fu-split-root-data-partition.patch',
+    ROOT / 'patches/ufs/0015-tb710fu-atomic-slot-count.patch',
+    ROOT / 'patches/ufs/0016-tb710fu-stream-prdt.patch',
+    ROOT / 'patches/ufs/0017-tb710fu-dpu-8slots.patch',
+    ROOT / 'patches/ufs/0018-tb710fu-read-pipeline-16k.patch',
 )
 
 
@@ -31,12 +35,25 @@ def sha(path):
 def stage_source(upstream_source, stage, patches=PATCHES):
     # Export the pinned commit, so host checks and kernel compilation cannot
     # accidentally include local cache edits, untracked files or CRLF checkout differences.
-    archive = subprocess.check_output(['git', '-C', str(upstream_source), 'archive', PIN])
+    stage = Path(stage).resolve()
+    if stage.exists() and any(stage.iterdir()):
+        raise ValueError(f'UFS staging directory is not empty: {stage}')
+    # git apply in a subdirectory silently skips paths outside the repository
+    # prefix, even with --check or --no-index. TMPDIR can be inside a checkout.
+    # Isolate the exported tree and discard repository overrides inherited
+    # from hooks before selecting the source or applying board patches.
+    local_vars = subprocess.check_output(['git', 'rev-parse', '--local-env-vars'], text=True).split()
+    env = {key: value for key, value in os.environ.items() if key not in local_vars}
+    env['GIT_NO_REPLACE_OBJECTS'] = '1'
+    git = ['git', '-c', 'core.autocrlf=false', '-c', 'core.eol=lf']
+    archive = subprocess.check_output([*git, '-C', str(upstream_source), 'archive', PIN], env=env)
     with tarfile.open(fileobj=io.BytesIO(archive)) as source_archive:
         source_archive.extractall(stage, filter='data')
+    env['GIT_CEILING_DIRECTORIES'] = str(stage.parent)
     for patch in patches:
-        subprocess.run(['git', 'apply', '--check', str(patch)], cwd=stage, check=True)
-        subprocess.run(['git', 'apply', str(patch)], cwd=stage, check=True)
+        path = str(Path(patch).resolve())
+        subprocess.run([*git, 'apply', '--check', path], cwd=stage, env=env, check=True)
+        subprocess.run([*git, 'apply', path], cwd=stage, env=env, check=True)
 
 
 def run_host_tests(stage, output_dir, patches=PATCHES):

@@ -1,0 +1,162 @@
+Subject: [PATCH] tb710fu: wired-aware VM pressure, 16K compactor threshold, and bg app idle warn
+
+Origin-Commit: 3915372d9bf1f4ba00a7896ba5759bf18b31e8c3
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+
+Fixes four desktop memory-management defects observed on 8 GiB (5.885 GiB usable)
+TB710FU macOS 27.3 with native 16 KiB pages and GPU wired BOs:
+1. VM_PRESSURE_NORMAL_TO_WARNING / WARNING_TO_CRITICAL only compared compressor
+   ratio against non-wired memory when the compressor is active, leaving
+   kern.memorystatus_vm_pressure_level stuck at 1 (Normal) even at
+   memorystatus_level=14 with 2.79 GiB wired, so NativeMetal (0035) and macOS
+   daemons never received DISPATCH_MEMORYPRESSURE_WARN/CRITICAL. Include
+   memorystatus_available_pages thresholds (with 115% hysteresis) on macOS+JETSAM.
+2. On 16 KiB pages (c_seg_max_pages == 4), a single unpopulated tail page is 25%,
+   permanently exceeding the 1/8 (12.5%) vm_compressor_needs_to_major_compact()
+   threshold and causing >1.8M wasted major-compaction iterations after boot.
+   Use a 3/8 wasted-page threshold when c_seg_max_pages <= 4.
+3. Enable MEMSTAT_CRITICAL_PURGE_CACHES on macOS+JETSAM and extend 0037's
+   idle-demotion warning to applications_aging_band (warning background apps
+   with >= 64 MiB footprint even when memlimit_inactive <= 0) so closed-window
+   PlayCover/desktop apps purge idle GPU BO pools promptly.
+4. Cap vm_global_user_wire_limit to 60% (instead of 80%) on <= 8 GiB macOS so
+   runaway userland/GPU wiring cannot starve the kernel and WindowServer.
+
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -10767,8 +10767,14 @@
+ 			return TRUE;
+ #endif /* CONFIG_FREEZE */
+ 		}
+ 		return FALSE;
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <
++		    memorystatus_get_soft_memlimit_page_shortage_threshold()) {
++			return TRUE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY < VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD) ? 1 : 0;
+ 	}
+ }
+@@ -10779,6 +10785,12 @@
+ 		uint32_t available_pages = memorystatus_get_available_page_count();
+ 		return available_pages < memorystatus_get_critical_page_shortage_threshold();
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <
++		    (memorystatus_get_critical_page_shortage_threshold() * 2U)) {
++			return TRUE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return vm_compressor_low_on_space() || (AVAILABLE_NON_COMPRESSED_MEMORY < ((12 * VM_PAGE_COMPRESSOR_SWAP_UNTHROTTLE_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+@@ -10795,6 +10807,12 @@
+ 		uint32_t target_threshold = (((115 * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100));
+ 		return available_pages > target_threshold;
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <=
++		    ((115U * memorystatus_get_soft_memlimit_page_shortage_threshold()) / 100U)) {
++			return FALSE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY > ((12 * VM_PAGE_COMPRESSOR_COMPACT_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+@@ -10807,6 +10825,12 @@
+ 		uint32_t target_threshold = (((115 * memorystatus_get_critical_page_shortage_threshold()) / 100));
+ 		return available_pages > target_threshold;
+ 	} else {
++#if XNU_TARGET_OS_OSX && CONFIG_JETSAM
++		if (memorystatus_get_available_page_count() <=
++		    ((115U * (memorystatus_get_critical_page_shortage_threshold() * 2U)) / 100U)) {
++			return FALSE;
++		}
++#endif /* XNU_TARGET_OS_OSX && CONFIG_JETSAM */
+ 		return (AVAILABLE_NON_COMPRESSED_MEMORY > ((14 * VM_PAGE_COMPRESSOR_SWAP_UNTHROTTLE_THRESHOLD) / 10)) ? 1 : 0;
+ 	}
+ }
+diff --git a/osfmk/vm/vm_compressor.c b/osfmk/vm/vm_compressor.c
+--- a/osfmk/vm/vm_compressor.c
++++ b/osfmk/vm/vm_compressor.c
+@@ -445,9 +445,12 @@
+ 	 *   if we don't have a lot of data in the compressor, then we don't need to bother caring about wasted space in holes
+ 	 */
+ 
++	const uint32_t frag_threshold = (c_seg_max_pages <= 4)
++	    ? (((incore_seg_count * 3U) / 8U) * c_seg_max_pages)
++	    : ((incore_seg_count / 8U) * c_seg_max_pages);
+ 	if ((c_segment_count >= (c_segments_nearing_limit / 8)) &&
+ 	    ((incore_seg_count * c_seg_max_pages) - VM_PAGE_COMPRESSOR_COUNT) >
+-	    ((incore_seg_count / 8) * c_seg_max_pages)) {
++	    frag_threshold) {
+ 		return true;
+ 	}
+ 	return false;
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -2764,6 +2764,12 @@
+ 		max_wire_percent = wire_limit_percents[available_mem_log];
+ 	}
+ 
++#if defined(XNU_TARGET_OS_OSX)
++	if (config_memsize <= (8ULL * 1024ULL * 1024ULL * 1024ULL) && max_wire_percent > 60) {
++		max_wire_percent = 60;
++	}
++#endif /* defined(XNU_TARGET_OS_OSX) */
++
+ 	limit = config_memsize * max_wire_percent / 100;
+ 	/* Cap the number of non lockable bytes at VM_NOT_USER_WIREABLE_MAX */
+ 	if (config_memsize - limit > VM_NOT_USER_WIREABLE_MAX) {
+diff --git a/bsd/kern/kern_memorystatus_notify.c b/bsd/kern/kern_memorystatus_notify.c
+--- a/bsd/kern/kern_memorystatus_notify.c
++++ b/bsd/kern/kern_memorystatus_notify.c
+@@ -1285,7 +1285,9 @@
+ SYSCTL_UINT(_kern_memorystatus, OID_AUTO, sustained_pressure_max_pri, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, &memstat_sustained_pressure_max_pri, 0, "");
+ #endif /* DEVELOPMENT || DEBUG */
+ 
+-#if CONFIG_JETSAM
++#if CONFIG_JETSAM && XNU_TARGET_OS_OSX
++#define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_SUSTAINED | MEMSTAT_CRITICAL_PURGE_CACHES)
++#elif CONFIG_JETSAM
+ #define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_SUSTAINED)
+ #else
+ #define MEMSTAT_PRESSURE_CONFIG_DEFAULT (MEMSTAT_WARNING_KILL_IDLE_THROTTLED | MEMSTAT_CRITICAL_PURGE_CACHES)
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -2562,14 +2562,19 @@
+ static void
+ _memstat_queue_idle_warn_locked(proc_t p, struct memstat_idle_demotion_warns *warns)
+ {
+-	if (warns == NULL || warns->count >= MEMSTAT_IDLE_DEMOTION_WARN_MAX || p->p_memstat_memlimit_inactive <= 0) {
++	if (warns == NULL || warns->count >= MEMSTAT_IDLE_DEMOTION_WARN_MAX) {
+ 		return;
+ 	}
++#if !XNU_TARGET_OS_OSX
++	if (p->p_memstat_memlimit_inactive <= 0) {
++		return;
++	}
++#endif
+ 	task_t t = proc_task(p);
+ 	if (t == TASK_NULL) {
+ 		return;
+ 	}
+-	const uint64_t limit = (uint64_t)p->p_memstat_memlimit_inactive << 20;
++	const uint64_t limit = (p->p_memstat_memlimit_inactive > 0) ? ((uint64_t)p->p_memstat_memlimit_inactive << 20) : (64ULL << 20);
+ 	const uint64_t footprint = get_task_phys_footprint(t);
+ 	if (footprint < (limit - (limit / 5))) {
+ 		p->p_memstat_state &= ~P_MEMSTAT_INACTIVE_WARNED;
+@@ -2667,7 +2672,7 @@
+ 
+ 	_memstat_perform_idle_demotion_for_band(system_procs_aging_band, &warns);
+ 	_memstat_perform_idle_demotion_for_band(system_procs_aging_band_stuck, &warns);
+-	_memstat_perform_idle_demotion_for_band(applications_aging_band, NULL);
++	_memstat_perform_idle_demotion_for_band(applications_aging_band, &warns);
+ 
+ 	_memstat_reschedule_idle_demotion_locked();
+ 

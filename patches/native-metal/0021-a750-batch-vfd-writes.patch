@@ -1,0 +1,88 @@
+Subject: [TB710FU] Coalesce contiguous A750 vertex fetch register writes
+
+Origin-Commit: breezeczz/UniXNU-caihong@cc0a82ec2bb4796e007ac712348a45fdab13546a
+Upstream-Ref: UniXNU/NativeMetal@119cfa7bb3f8806385feafb6721ab4a53b6be890
+
+--- a/cpp/pm4-a740/src/sysmem_3d.cpp
++++ b/cpp/pm4-a740/src/sysmem_3d.cpp
+@@ -3063,29 +3063,33 @@
+     NmEmitStatus st = writer.emit_reg32(vfd0);
+     if (st != NM_EMIT_OK) return st;
+
+-    for (uint32_t i = 0; i < pl.binding_count; ++i) {
+-        const auto &b = pl.bindings[i];
+-        const auto vbase = pack_A6XX_VFD_VERTEX_BUFFER_BASE(i, {.qword = b.va});
+-        const auto vsize = A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = static_cast<uint32_t>(b.size_bytes));
+-        const auto vstride = A6XX_VFD_VERTEX_BUFFER_STRIDE(i, .dword = b.stride);
+-        const uint32_t vb[4] = {
+-            static_cast<uint32_t>(vbase.value & 0xFFFFFFFFu),
+-            static_cast<uint32_t>((vbase.value >> 32) & 0xFFFFFFFFu),
+-            static_cast<uint32_t>(vsize.value),
+-            static_cast<uint32_t>(vstride.value),
+-        };
+-        st = writer.emit_pkt4(vbase.reg, vb, 4);
+-        if (st != NM_EMIT_OK) return st;
+-    }
+-
+-    uint32_t dest_vals[16]{};
+-    for (uint32_t i = 0; i < pl.attr_count; ++i) {
+-        const uint32_t fi[2] = {attrs[i].instr_val, attrs[i].step_val};
+-        st = writer.emit_pkt4(attrs[i].instr_reg, fi, 2);
+-        if (st != NM_EMIT_OK) return st;
+-        dest_vals[i] = attrs[i].dest_val;
++    // Each contiguous register bank fits one PKT4 (at most 64 of 127 words).
++    static_assert(REG_A6XX_VFD_VERTEX_BUFFER(1) == REG_A6XX_VFD_VERTEX_BUFFER(0) + 4u);
++    static_assert(REG_A6XX_VFD_FETCH_INSTR(1) == REG_A6XX_VFD_FETCH_INSTR(0) + 2u);
++    if (pl.binding_count) {
++        uint32_t vb[16 * 4];
++        for (uint32_t i = 0; i < pl.binding_count; ++i) {
++            const auto &b = pl.bindings[i];
++            const auto vbase = pack_A6XX_VFD_VERTEX_BUFFER_BASE(i, {.qword = b.va});
++            const auto vsize = A6XX_VFD_VERTEX_BUFFER_SIZE(i, .dword = static_cast<uint32_t>(b.size_bytes));
++            const auto vstride = A6XX_VFD_VERTEX_BUFFER_STRIDE(i, .dword = b.stride);
++            vb[4*i]     = static_cast<uint32_t>(vbase.value);
++            vb[4*i + 1] = static_cast<uint32_t>(vbase.value >> 32);
++            vb[4*i + 2] = static_cast<uint32_t>(vsize.value);
++            vb[4*i + 3] = static_cast<uint32_t>(vstride.value);
++        }
++        st = writer.emit_pkt4(REG_A6XX_VFD_VERTEX_BUFFER(0), vb, 4u * pl.binding_count);
++        if (st != NM_EMIT_OK) return st;
+     }
+     if (pl.attr_count > 0) {
++        uint32_t fetch[16 * 2], dest_vals[16];
++        for (uint32_t i = 0; i < pl.attr_count; ++i) {
++            fetch[2*i] = attrs[i].instr_val;
++            fetch[2*i + 1] = attrs[i].step_val;
++            dest_vals[i] = attrs[i].dest_val;
++        }
++        st = writer.emit_pkt4(attrs[0].instr_reg, fetch, 2u * pl.attr_count);
++        if (st != NM_EMIT_OK) return st;
+         st = writer.emit_pkt4(attrs[0].dest_reg, dest_vals, pl.attr_count);
+         if (st != NM_EMIT_OK) return st;
+     }
+@@ -3944,9 +3948,9 @@
+     if (!valid) {
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+-    NmEmitStatus st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = vertex_start));
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
++    static_assert(REG_A6XX_VFD_INSTANCE_START_OFFSET == REG_A6XX_VFD_INDEX_OFFSET + 1u);
++    const uint32_t offsets[] = {vertex_start, base_instance};
++    NmEmitStatus st = writer.emit_pkt4(REG_A6XX_VFD_INDEX_OFFSET, offsets, 2u);
+     if (st != NM_EMIT_OK) return st;
+     st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u, vertex_start, base_instance);
+     if (st != NM_EMIT_OK) return st;
+@@ -4003,9 +4007,9 @@
+         return NM_EMIT_ERR_INVALID_ARGUMENT;
+     }
+
+-    NmEmitStatus st = writer.emit_reg32(A6XX_VFD_INDEX_OFFSET(.dword = static_cast<uint32_t>(vertex_offset)));
+-    if (st != NM_EMIT_OK) return st;
+-    st = writer.emit_reg32(A6XX_VFD_INSTANCE_START_OFFSET(.dword = base_instance));
++    static_assert(REG_A6XX_VFD_INSTANCE_START_OFFSET == REG_A6XX_VFD_INDEX_OFFSET + 1u);
++    const uint32_t offsets[] = {static_cast<uint32_t>(vertex_offset), base_instance};
++    NmEmitStatus st = writer.emit_pkt4(REG_A6XX_VFD_INDEX_OFFSET, offsets, 2u);
+     if (st != NM_EMIT_OK) return st;
+     st = emit_vs_driver_params(writer, vs_dp_offset_vec4, vs_dp_dwords, 0u,
+                                static_cast<uint32_t>(vertex_offset), base_instance);

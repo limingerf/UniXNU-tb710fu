@@ -1,11 +1,12 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Original 3-pin Pogo Keyboard & Touchpad (QUP1_SE7 UART + owb_ppp).
  *
- * Hardware facts from TB710FU-Archlinux (deploy/pogo-pen/):
+ * Hardware facts from TB710FU-Archlinux (deploy/pogo-pen/) & TB710FU-WOA (tb710pogo):
+ *   - Power rails: PM8550B ldob1 (1.800 V, HPM) & ldob8 (3.296 V, HPM) via RPMh TCS 2
  *   - QUP1_SE7 (0x00A9C000), 921600 baud 8N1 half-duplex
- *   - GPIO62/63 = qup1_se7 (func 1), GPIO81 = plug (0=attached, 1=detached)
- *   - GPIO100 = tx-en (1=TX + 450 us delay, 0=RX), GPIO137 = uart-wake
- *   - owb_ppp framing: 7E FF [seed] [scrambled...] [crc8] 7E
+ *   - GPIO62/63 = qup1_se7 (func 1, 2mA, bias-disable), GPIO81 = plug (0=attached, 1=detached, pull-up)
+ *   - GPIO100 = tx-en (1=TX + 450 us delay, 0=RX, output low 2mA), GPIO137 = uart-wake (input, bias-disable)
+ *   - owb_ppp framing: 7E 7E FF [seed] [scrambled...] [crc8] 7E
  */
 #ifndef TB710FU_POGO_H
 #define TB710FU_POGO_H
@@ -25,6 +26,19 @@
 #define TB710FU_POGO_EVT_TOUCH          0x13u
 #define TB710FU_POGO_EVT_KB_DISABLE_STS 0x14u
 #define TB710FU_POGO_EVT_SYNC_UPLINK    0x16u
+#define TB710FU_POGO_EVT_HOST_CMD_ECHO  0x6Au
+
+/* RPMh cmd-db & APPS RSC DRV2 (SM8650) */
+#define TB710FU_POGO_CMD_DB_BASE        UINT64_C(0x081C60000)
+#define TB710FU_POGO_CMD_DB_BYTES       0x20000u
+#define TB710FU_POGO_RSC_DRV2_BASE      UINT64_C(0x17A20000)
+#define TB710FU_POGO_RSC_BYTES          0x10000u
+#define TB710FU_POGO_CMD_DB_MAGIC       0x0C0330DBu
+
+/* GCC GPLL0 & QUP1_SE7 */
+#define TB710FU_GCC_GPLL0_MODE          0x00000u
+#define TB710FU_GCC_GPLL0_VOTE          0x52020u
+#define TB710FU_QUP_HW_VER_2_5          0x20050000u
 
 /* Additional QUPv3 GENI UART register offsets (qcom_geni_serial.c / geni-se.h) */
 #define TB710FU_GENI_UART_LOOPBACK_CFG  0x22Cu
@@ -43,15 +57,17 @@
 #define TB710FU_GENI_S_CMD_CTRL         0x634u
 
 #define TB710FU_GENI_PROTO_UART         2u
+#define TB710FU_GENI_PACK_4X8_LSB_CFG0  0x0004380Eu
+#define TB710FU_GENI_PACK_4X8_LSB_CFG1  0x000C3E0Eu
 #define TB710FU_GENI_UART_CTS_MASK      (1u << 1)
-#define TB710FU_GENI_UART_MANUAL_RFR_EN (1u << 31)
-#define TB710FU_GENI_UART_RFR_READY     (1u << 0)
-#define TB710FU_GENI_UART_RFR_NOT_READY (1u << 1)
 #define TB710FU_GENI_UART_START_TX      (1u << 27)
 #define TB710FU_GENI_UART_START_READ    (1u << 27)
 #define TB710FU_GENI_S_CMD_ABORT        (1u << 1)
 #define TB710FU_GENI_S_CMD_DONE         (1u << 0)
 #define TB710FU_GENI_S_CMD_ABORT_DONE   (1u << 5)
+#define TB710FU_GENI_S_STATUS_ACTIVE    (1u << 12)
+#define TB710FU_GENI_M_TX_ERR_BITS      0x3Eu
+#define TB710FU_GENI_S_RX_ERR_BITS      0x2Eu
 
 static const uint8_t kOwbKeyDict[64] = {
     0xB8, 0x02, 0xD9, 0x57, 0xC6, 0x48, 0xC2, 0x13, 0xD7, 0xA6, 0x30, 0xBF, 0x40, 0xD3, 0x07, 0xCE,
@@ -67,27 +83,211 @@ struct tb710fu_pogo_state {
     Region plugPin;
     Region txEnPin;
     Region wakePin;
+    Region rsc;
+    uint32_t ldob1Addr;
+    uint32_t ldob8Addr;
+    bool railsVoted;
     bool mapped;
     bool uartReady;
     bool attached;
     bool txActive;
     uint32_t txSeq;
-    uint8_t rxRaw[512];
+    uint8_t parseState;
+    uint8_t rxRaw[256];
     size_t rxRawLen;
-    uint8_t prevTouchButtons;
+    bool fnMode;
+    bool tpDisabled;
+    uint8_t kbModifiers;
+    uint8_t kbKeys[6];
+    uint16_t mmUsage[2];
+    uint8_t lastKbReport[8];
+    int8_t trackId;
     bool touchHavePrev;
     int32_t touchPrevX;
     int32_t touchPrevY;
+    int32_t accX;
+    int32_t accY;
+    bool scrollValid;
+    int32_t scrollPrevY;
+    int32_t accScrollY;
+    uint8_t btnRaw;
+    uint8_t btnRawCount;
+    uint8_t btnCommitted;
+    bool physClickIsRight;
+    uint8_t prevTouchButtons;
+    uint8_t prevActiveCount;
+    uint8_t tapMaxFingers;
+    bool tapMoved;
+    bool tapPhysClicked;
+    int32_t tapStartX;
+    int32_t tapStartY;
+    uint64_t tapStartNs;
+    uint8_t tapPendingBtn;
+    uint64_t tapReleaseNs;
     uint32_t rxFrames;
     uint32_t rxErrors;
     uint32_t txFrames;
+    uint32_t echoFrames;
 };
+
+static inline uint32_t pogo_cmd_db_lookup(const uint8_t *db, size_t bytes, const char *name)
+{
+    auto le16 = [](const uint8_t *p) -> uint16_t {
+        return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+    };
+    auto le32 = [&](const uint8_t *p) -> uint32_t {
+        return (uint32_t)le16(p) | ((uint32_t)le16(p + 2) << 16);
+    };
+    if (!db || bytes < 144u || le32(db + 4u) != TB710FU_POGO_CMD_DB_MAGIC) return 0u;
+    uint8_t id[8] = {};
+    for (unsigned i = 0; i < 8u && name[i]; ++i) id[i] = (uint8_t)name[i];
+    for (unsigned s = 0; s < 8u; ++s) {
+        const uint8_t *slave = db + 8u + 16u * s;
+        if (!le16(slave)) break;
+        const size_t headers = 144u + le16(slave + 2u);
+        const size_t count = le16(slave + 6u);
+        if (headers > bytes || count * 24u > bytes - headers) return 0u;
+        for (size_t e = 0; e < count; ++e) {
+            const uint8_t *ent = db + headers + 24u * e;
+            if (memcmp(ent, id, 8u) == 0) return le32(ent + 16u);
+        }
+    }
+    return 0u;
+}
+
+static inline bool pogo_vote_vrm_rails(struct tb710fu_pogo_state *st)
+{
+    if (!st || !st->rsc.va || !st->ldob1Addr || !st->ldob8Addr) return false;
+    IOLock *lock = tb710fu_rpmh_tcs2_lock ? tb710fu_rpmh_tcs2_lock() : nullptr;
+    if (!lock) return false;
+    IOLockLock(lock);
+
+    const uint32_t drvId = rd32(st->rsc, 0u);
+    const bool v3 = ((drvId >> 16) & 0xFFu) >= 3u;
+    const uint32_t tcsStride = 672u;
+    const uint32_t waitOff = v3 ? 0x20u : 0x10u;
+    const uint32_t ctrlOff = v3 ? 0x24u : 0x14u;
+    const uint32_t enOff   = v3 ? 0x2Cu : 0x1Cu;
+    const uint32_t msgOff  = v3 ? 0x34u : 0x30u;
+    const uint32_t addrOff = v3 ? 0x38u : 0x34u;
+    const uint32_t dataOff = v3 ? 0x3Cu : 0x38u;
+    const uint32_t base    = tcsStride * 2u;
+
+    const uintptr_t irqReg = st->rsc.va + 0xD00u;
+    const uint32_t prevIrq = tb710fu_rpmh_irq_update
+        ? tb710fu_rpmh_irq_update(irqReg, 1u << 2, 1u << 2)
+        : UINT32_MAX;
+    if (prevIrq == UINT32_MAX) {
+        IOLockUnlock(lock);
+        return false;
+    }
+
+    auto issue = [&](uint32_t addr, uint32_t val) {
+        wr32(st->rsc, 0xD00u + base + ctrlOff, 0u);
+        wr32(st->rsc, 0xD00u + 0x08u, 1u << 2);
+        wr32(st->rsc, 0xD00u + base + msgOff, 8u | (1u << 8) | (1u << 16));
+        wr32(st->rsc, 0xD00u + base + addrOff, addr);
+        wr32(st->rsc, 0xD00u + base + dataOff, val);
+        wr32(st->rsc, 0xD00u + base + waitOff, 1u);
+        wr32(st->rsc, 0xD00u + base + enOff, 1u);
+        wr32(st->rsc, 0xD00u + base + ctrlOff, 1u << 16);
+        wr32(st->rsc, 0xD00u + base + ctrlOff, (1u << 16) | (1u << 24));
+        IODelay(2000u);
+        wr32(st->rsc, 0xD00u + 0x08u, 1u << 2);
+        wr32(st->rsc, 0xD00u + base + ctrlOff, 0u);
+        wr32(st->rsc, 0xD00u + base + enOff, 0u);
+    };
+
+    /* PM8550B ldob1 (1.800 V, HPM) & ldob8 (3.296 V, HPM) */
+    issue(st->ldob1Addr + 8u, 7u);
+    issue(st->ldob1Addr + 0u, 1800u);
+    issue(st->ldob1Addr + 4u, 1u);
+    issue(st->ldob8Addr + 8u, 7u);
+    issue(st->ldob8Addr + 0u, 3296u);
+    issue(st->ldob8Addr + 4u, 1u);
+
+    (void)tb710fu_rpmh_irq_update(irqReg, 1u << 2, prevIrq & (1u << 2));
+    IOLockUnlock(lock);
+    st->railsVoted = true;
+    return true;
+}
+
+static inline bool pogo_init_rails(struct tb710fu_pogo_state *st)
+{
+    Region cmdDb{};
+    if (!map_region(TB710FU_POGO_CMD_DB_BASE, TB710FU_POGO_CMD_DB_BYTES, cmdDb) ||
+        !map_region(TB710FU_POGO_RSC_DRV2_BASE, TB710FU_POGO_RSC_BYTES, st->rsc)) {
+        if (cmdDb.keep) cmdDb.keep->release();
+        TB710FU_LOG("pogo: rpmh cmd-db/rsc map failed\n");
+        return false;
+    }
+    uint8_t *db = (uint8_t *)IOMallocData(TB710FU_POGO_CMD_DB_BYTES);
+    if (!db) {
+        cmdDb.keep->release();
+        return false;
+    }
+    for (unsigned off = 0u; off < TB710FU_POGO_CMD_DB_BYTES; off += 4u) {
+        const uint32_t w = rd32(cmdDb, off);
+        db[off + 0u] = (uint8_t)(w & 0xFFu);
+        db[off + 1u] = (uint8_t)((w >> 8) & 0xFFu);
+        db[off + 2u] = (uint8_t)((w >> 16) & 0xFFu);
+        db[off + 3u] = (uint8_t)((w >> 24) & 0xFFu);
+    }
+    cmdDb.keep->release();
+
+    st->ldob1Addr = pogo_cmd_db_lookup(db, TB710FU_POGO_CMD_DB_BYTES, "ldob1");
+    if (!st->ldob1Addr) st->ldob1Addr = pogo_cmd_db_lookup(db, TB710FU_POGO_CMD_DB_BYTES, "ldo1b");
+    st->ldob8Addr = pogo_cmd_db_lookup(db, TB710FU_POGO_CMD_DB_BYTES, "ldob8");
+    if (!st->ldob8Addr) st->ldob8Addr = pogo_cmd_db_lookup(db, TB710FU_POGO_CMD_DB_BYTES, "ldo8b");
+    IOFreeData(db, TB710FU_POGO_CMD_DB_BYTES);
+
+    const bool ok = pogo_vote_vrm_rails(st);
+    TB710FU_LOG("pogo: rails ldob1=0x%x ldob8=0x%x voted=%u\n",
+                st->ldob1Addr, st->ldob8Addr, ok ? 1u : 0u);
+    return ok;
+}
 
 static inline void pogo_txen_set(struct tb710fu_pogo_state *st, bool tx)
 {
     if (st->txEnPin.va == 0u) return;
-    wr32(st->txEnPin, 0x0004u, tx ? 2u : 0u);
-    if (tx) IODelay(450);
+    uint32_t io = rd32(st->txEnPin, 0x0004u);
+    if (tx) io |= 2u;
+    else    io &= ~2u;
+    wr32(st->txEnPin, 0x0004u, io);
+}
+
+static inline void pogo_se_abort_rx(struct tb710fu_pogo_state *st)
+{
+    wr32(st->se7, TB710FU_GENI_S_CMD_CTRL, TB710FU_GENI_S_CMD_ABORT);
+    for (unsigned i = 0u; i < 20000u; ++i) {
+        if ((rd32(st->se7, TB710FU_GENI_S_CMD_CTRL) & TB710FU_GENI_S_CMD_ABORT) == 0u) break;
+        IODelay(1);
+    }
+    wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, TB710FU_GENI_S_CMD_DONE | TB710FU_GENI_S_CMD_ABORT_DONE);
+    wr32(st->se7, TB710FU_GENI_FORCE_DEFAULT, TB710FU_GENI_FORCE_DEFAULT_BIT);
+    wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
+    wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+}
+
+static inline void pogo_se_abort_tx(struct tb710fu_pogo_state *st)
+{
+    wr32(st->se7, TB710FU_GENI_M_CMD_CTRL, TB710FU_GENI_M_CMD_ABORT);
+    for (unsigned i = 0u; i < 20000u; ++i) {
+        if ((rd32(st->se7, TB710FU_GENI_M_CMD_CTRL) & TB710FU_GENI_M_CMD_ABORT) == 0u) break;
+        IODelay(1);
+    }
+    wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, TB710FU_GENI_M_CMD_DONE | TB710FU_GENI_M_CMD_ABORT_DONE);
+    wr32(st->se7, TB710FU_GENI_FORCE_DEFAULT, TB710FU_GENI_FORCE_DEFAULT_BIT);
+    wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
+}
+
+static inline void pogo_se_arm_rx(struct tb710fu_pogo_state *st)
+{
+    uint32_t sCmd = rd32(st->se7, TB710FU_GENI_S_CMD0);
+    sCmd &= ~(0x1Fu << 27);
+    sCmd |= TB710FU_GENI_UART_START_READ;
+    wr32(st->se7, TB710FU_GENI_S_CMD0, sCmd);
 }
 
 static inline size_t pogo_ppp_encode(const uint8_t *payload, size_t len, uint8_t seed,
@@ -118,7 +318,7 @@ static inline size_t pogo_ppp_encode(const uint8_t *payload, size_t len, uint8_t
     seed &= 0x7Fu;
     emit_esc(seed);
     for (size_t i = 0u; i < len; ++i) {
-        emit_esc((uint8_t)(payload[i] ^ kOwbKeyDict[(seed + i) % 64u]));
+        emit_esc((uint8_t)(payload[i] ^ kOwbKeyDict[(seed + i) & 63u]));
     }
     if (crc == TB710FU_POGO_PPP_FLAG1) {
         out[pos++] = TB710FU_POGO_PPP_ESC;
@@ -136,14 +336,14 @@ static inline size_t pogo_ppp_encode(const uint8_t *payload, size_t len, uint8_t
 static inline int pogo_ppp_decode_frame(const uint8_t *frame, size_t len,
                                         uint8_t *outPayload, size_t outCap)
 {
-    if (!frame || !outPayload || len <= 5u) return -1;
+    if (!frame || !outPayload || len <= 4u) return -1;
     size_t head = 0u;
-    while (head + 2u < len) {
+    while (head + 4u < len) {
         if (frame[head] == TB710FU_POGO_PPP_FLAG1 && frame[head + 1u] == TB710FU_POGO_PPP_FLAG2)
             break;
         ++head;
     }
-    if (head + 2u >= len) return -1;
+    if (head + 4u >= len) return -1;
     head += 2u;
 
     size_t endFlag = head;
@@ -164,7 +364,7 @@ static inline int pogo_ppp_decode_frame(const uint8_t *frame, size_t len,
     }
     if (tail <= head) return -1;
 
-    uint8_t raw[256];
+    uint8_t raw[160];
     size_t rawLen = 0u;
     uint8_t crcSum = 0u;
     for (size_t i = head; i < tail;) {
@@ -191,41 +391,43 @@ static inline int pogo_ppp_decode_frame(const uint8_t *frame, size_t len,
     const uint8_t seed = raw[0];
     const size_t payLen = rawLen - 1u;
     for (size_t i = 0u; i < payLen; ++i) {
-        outPayload[i] = (uint8_t)(raw[1u + i] ^ kOwbKeyDict[(seed + i) % 64u]);
+        outPayload[i] = (uint8_t)(raw[1u + i] ^ kOwbKeyDict[(seed + i) & 63u]);
     }
     return (int)payLen;
 }
 
-static inline bool pogo_uart_vote_and_config_clocks(void)
+static inline bool pogo_uart_vote_and_config_clocks(uint32_t *outHwVer, uint32_t *outOversampling)
 {
-    Region gcc{};
-    if (!map_region(TB710FU_GCC_BASE, 0x60000u, gcc)) {
+    Region gcc{}, wrap1{};
+    if (!map_region(TB710FU_GCC_BASE, 0x60000u, gcc) ||
+        !map_region(TB710FU_QUP_WRAP1_BASE, TB710FU_QUP_WRAP1_BYTES, wrap1)) {
+        if (gcc.keep) gcc.keep->release();
         return false;
     }
 
-    /* Vote QUP1 wrapper common clocks + SE7 vote bit (0x152010 bit 16) */
-    (void)tb710fu_qup1_vote_update(TB710FU_GCC_WRAP1_COMMON, TB710FU_GCC_WRAP1_COMMON);
-    const uint32_t vote2Before = rd32(gcc, 0x52010u);
-    wr32(gcc, 0x52010u, vote2Before | TB710FU_GCC_SE7_VOTE_MASK);
+    wr32(gcc, TB710FU_GCC_GPLL0_VOTE, rd32(gcc, TB710FU_GCC_GPLL0_VOTE) | 1u);
+    for (unsigned i = 0u; i < 20000u; ++i) {
+        if ((rd32(gcc, TB710FU_GCC_GPLL0_MODE) & 0xC0000000u) == 0xC0000000u) break;
+        IODelay(1);
+    }
 
-    /* Configure gcc_qupv3_wrap1_s7_clk_src to 14.7456 MHz (921600 * 16):
-     * P_GCC_GPLL0_OUT_EVEN (src=6, 300 MHz), div=1 (hid_div=1), M=768, N=15625. */
+    (void)tb710fu_qup1_vote_update(TB710FU_GCC_WRAP1_COMMON, TB710FU_GCC_WRAP1_COMMON);
+    wr32(gcc, 0x52010u, rd32(gcc, 0x52010u) | TB710FU_GCC_SE7_VOTE_MASK);
+
+    const uint32_t hwver = rd32(wrap1, TB710FU_QUP_HW_VER);
+    const uint32_t oversampling = (hwver >= TB710FU_QUP_HW_VER_2_5) ? 16u : 32u;
+    if (outHwVer) *outHwVer = hwver;
+    if (outOversampling) *outOversampling = oversampling;
+
     const uint32_t cmd = TB710FU_GCC_SE7_RCG_CMD;
-    const uint32_t mVal = 768u;
-    const uint32_t nVal = 15625u;
-    const uint32_t notNMinusM = (~(nVal - mVal)) & 0xFFFFu;
-    const uint32_t not2D = (~nVal) & 0xFFFFu;
-    wr32(gcc, cmd + 0x08u, mVal);
-    wr32(gcc, cmd + 0x0Cu, notNMinusM);
-    wr32(gcc, cmd + 0x10u, not2D);
-    uint32_t cfg = rd32(gcc, cmd + 0x04u);
-    cfg &= ~((0x7u << 8) | 0x1Fu | (3u << 12));
-    cfg |= (6u << 8) | 1u | (2u << 12); /* src=6, div=1, dual-edge MND */
-    wr32(gcc, cmd + 0x04u, cfg);
+    wr32(gcc, cmd + 0x08u, oversampling == 16u ? 0x0300u : 0x0600u);
+    wr32(gcc, cmd + 0x0Cu, oversampling == 16u ? 0xC5F6u : 0xC8F6u);
+    wr32(gcc, cmd + 0x10u, 0xC2F6u);
+    wr32(gcc, cmd + 0x04u, 0x2601u);
     wr32(gcc, cmd, rd32(gcc, cmd) | 1u);
-    for (unsigned i = 0u; i < 100u; ++i) {
+    for (unsigned i = 0u; i < 20000u; ++i) {
         if ((rd32(gcc, cmd) & 1u) == 0u) break;
-        IODelay(5);
+        IODelay(1);
     }
 
     bool running = false;
@@ -237,13 +439,15 @@ static inline bool pogo_uart_vote_and_config_clocks(void)
         }
         IOSleep(1);
     }
+    wrap1.keep->release();
     gcc.keep->release();
     return running;
 }
 
 static inline bool pogo_uart_init_hw(struct tb710fu_pogo_state *st)
 {
-    if (!pogo_uart_vote_and_config_clocks()) {
+    uint32_t hwver = 0u, oversampling = 16u;
+    if (!pogo_uart_vote_and_config_clocks(&hwver, &oversampling)) {
         TB710FU_LOG("pogo: SE7 clock did not start; Pogo UART disabled\n");
         return false;
     }
@@ -259,101 +463,169 @@ static inline bool pogo_uart_init_hw(struct tb710fu_pogo_state *st)
         return false;
     }
 
-    /* Abort any stale RX command */
-    wr32(st->se7, TB710FU_GENI_S_CMD_CTRL, TB710FU_GENI_S_CMD_ABORT);
-    for (unsigned i = 0u; i < 100u; ++i) {
-        if ((rd32(st->se7, TB710FU_GENI_S_CMD_CTRL) & TB710FU_GENI_S_CMD_ABORT) == 0u) break;
-        IODelay(10);
-    }
-    wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, TB710FU_GENI_S_CMD_DONE | TB710FU_GENI_S_CMD_ABORT_DONE);
-    wr32(st->se7, TB710FU_GENI_FORCE_DEFAULT, TB710FU_GENI_FORCE_DEFAULT_BIT);
+    pogo_se_abort_rx(st);
+    pogo_se_abort_tx(st);
 
-    /* FIFO mode, 8-bit 4-bytes/word packing, 921600 8N1 (14.7456 MHz / (16 * 1)) */
+    wr32(st->se7, TB710FU_GENI_GSI_EVENT_EN, 0u);
+    wr32(st->se7, TB710FU_GENI_IRQ_EN, 0u);
+    wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+    wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
+    wr32(st->se7, TB710FU_GENI_CGC_CTRL, rd32(st->se7, TB710FU_GENI_CGC_CTRL) | 0x7Fu);
+    wr32(st->se7, TB710FU_GENI_DMA_GENERAL_CFG, rd32(st->se7, TB710FU_GENI_DMA_GENERAL_CFG) | 0x0Fu);
+    wr32(st->se7, TB710FU_GENI_OUTPUT_CTRL, 0x7Fu);
+    wr32(st->se7, TB710FU_GENI_FORCE_DEFAULT, TB710FU_GENI_FORCE_DEFAULT_BIT);
     wr32(st->se7, TB710FU_GENI_DMA_MODE_EN, 0u);
-    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG0, 0x000F8206u); /* 4x 8-bit LSB-first */
-    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG1, 0u);
-    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG0, 0x000F8206u);
-    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG1, 0u);
     wr32(st->se7, TB710FU_GENI_CLK_SEL, 0u);
-    wr32(st->se7, TB710FU_GENI_SER_M_CLK_CFG, (1u << 4) | 1u);
-    wr32(st->se7, TB710FU_GENI_SER_S_CLK_CFG, (1u << 4) | 1u);
+
+    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG0, TB710FU_GENI_PACK_4X8_LSB_CFG0);
+    wr32(st->se7, TB710FU_GENI_TX_PACKING_CFG1, TB710FU_GENI_PACK_4X8_LSB_CFG1);
+    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG0, TB710FU_GENI_PACK_4X8_LSB_CFG0);
+    wr32(st->se7, TB710FU_GENI_RX_PACKING_CFG1, TB710FU_GENI_PACK_4X8_LSB_CFG1);
+    wr32(st->se7, TB710FU_GENI_BYTE_GRAN, 0u);
+
+    wr32(st->se7, TB710FU_GENI_UART_MANUAL_RFR, 0u);
     wr32(st->se7, TB710FU_GENI_UART_LOOPBACK_CFG, 0u);
     wr32(st->se7, TB710FU_GENI_UART_TX_TRANS_CFG, TB710FU_GENI_UART_CTS_MASK);
-    wr32(st->se7, TB710FU_GENI_UART_TX_PARITY_CFG, 0u);
     wr32(st->se7, TB710FU_GENI_UART_RX_TRANS_CFG, 0u);
+    wr32(st->se7, TB710FU_GENI_UART_TX_PARITY_CFG, 0u);
     wr32(st->se7, TB710FU_GENI_UART_RX_PARITY_CFG, 0u);
     wr32(st->se7, TB710FU_GENI_UART_TX_WORD_LEN, 8u);
     wr32(st->se7, TB710FU_GENI_UART_RX_WORD_LEN, 8u);
     wr32(st->se7, TB710FU_GENI_UART_TX_STOP_LEN, 0u);
     wr32(st->se7, TB710FU_GENI_UART_RX_STALE_CNT, 160u);
+
+    wr32(st->se7, TB710FU_GENI_SER_M_CLK_CFG, (1u << 4) | 1u);
+    wr32(st->se7, TB710FU_GENI_SER_S_CLK_CFG, (1u << 4) | 1u);
     wr32(st->se7, TB710FU_GENI_RX_WATERMARK, 2u);
-    wr32(st->se7, TB710FU_GENI_RX_RFR_WATERMARK, 14u);
-    wr32(st->se7, TB710FU_GENI_UART_MANUAL_RFR,
-         TB710FU_GENI_UART_MANUAL_RFR_EN | TB710FU_GENI_UART_RFR_READY);
-    wr32(st->se7, TB710FU_GENI_S_CMD0, TB710FU_GENI_UART_START_READ);
+    wr32(st->se7, TB710FU_GENI_TX_WATERMARK, 2u);
+    wr32(st->se7, TB710FU_GENI_RX_RFR_WATERMARK, 8u);
+    wr32(st->se7, TB710FU_GENI_M_IRQ_EN, 0x4C00003Fu);
+    wr32(st->se7, TB710FU_GENI_S_IRQ_EN, 0x0C00003Fu);
+
+    const uint32_t words = rd32(st->se7, TB710FU_GENI_RX_FIFO_STATUS) & TB710FU_GENI_RX_WC_MASK;
+    for (uint32_t i = 0u; i < words && i < 256u; ++i) (void)rd32(st->se7, TB710FU_GENI_RX_FIFO);
+    wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, 0xFFFFFFFFu);
+    wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+
+    pogo_se_arm_rx(st);
     st->uartReady = true;
-    TB710FU_LOG("pogo: SE7 UART 921600 ready (fwRev=0x%08x)\n", fwRev);
+    TB710FU_LOG("pogo: SE7 UART 921600 ready (fw=0x%08x hwver=0x%08x os=%u)\n",
+                fwRev, hwver, oversampling);
     return true;
 }
 
-static inline void pogo_uart_write_raw(struct tb710fu_pogo_state *st, const uint8_t *data, size_t len)
+static inline bool pogo_uart_write_raw(struct tb710fu_pogo_state *st, const uint8_t *data, size_t len)
 {
-    if (!st->uartReady || !data || len == 0u) return;
+    if (!st->uartReady || !data || len == 0u) return false;
     pogo_txen_set(st, true);
-    wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, TB710FU_GENI_M_CMD_DONE);
-    wr32(st->se7, TB710FU_GENI_UART_TX_TRANS_LEN, (uint32_t)len);
-    wr32(st->se7, TB710FU_GENI_M_CMD0, TB710FU_GENI_UART_START_TX);
+    IODelay(450);
 
-    for (size_t i = 0u; i < len; i += 4u) {
-        uint32_t word = 0u;
-        const size_t chunk = (len - i) < 4u ? (len - i) : 4u;
-        for (size_t b = 0u; b < chunk; ++b) {
-            word |= (uint32_t)data[i + b] << (8u * b);
-        }
-        for (unsigned spin = 0u; spin < 500u; ++spin) {
-            if ((rd32(st->se7, TB710FU_GENI_TX_FIFO_STATUS) & TB710FU_GENI_TX_FIFO_WC_MASK) < 14u)
-                break;
+    bool ok = true;
+    for (size_t i = 0u; i < len; ++i) {
+        uint32_t status = 0u;
+        wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, 0xFFFFFFFFu);
+        wr32(st->se7, TB710FU_GENI_UART_TX_TRANS_LEN, 1u);
+        wr32(st->se7, TB710FU_GENI_M_CMD0, TB710FU_GENI_UART_START_TX);
+
+        for (unsigned spin = 0u; spin < 10000u; ++spin) {
+            status = rd32(st->se7, TB710FU_GENI_M_IRQ_STATUS);
+            if ((status & TB710FU_GENI_M_TX_FIFO_WATERMARK) != 0u) break;
             IODelay(10);
         }
-        wr32(st->se7, TB710FU_GENI_TX_FIFO, word);
-    }
-    for (unsigned spin = 0u; spin < 2000u; ++spin) {
-        if ((rd32(st->se7, TB710FU_GENI_M_IRQ_STATUS) & TB710FU_GENI_M_CMD_DONE) != 0u) {
-            wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, TB710FU_GENI_M_CMD_DONE);
+        if ((status & TB710FU_GENI_M_TX_FIFO_WATERMARK) == 0u) {
+            pogo_se_abort_tx(st);
+            ok = false;
             break;
         }
-        IODelay(10);
+        wr32(st->se7, TB710FU_GENI_TX_FIFO, (uint32_t)data[i]);
+        wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, TB710FU_GENI_M_TX_FIFO_WATERMARK);
+
+        for (unsigned spin = 0u; spin < 10000u; ++spin) {
+            status = rd32(st->se7, TB710FU_GENI_M_IRQ_STATUS);
+            if ((status & (TB710FU_GENI_M_CMD_DONE | TB710FU_GENI_M_TX_ERR_BITS)) != 0u) break;
+            IODelay(10);
+        }
+        wr32(st->se7, TB710FU_GENI_M_IRQ_CLEAR, status);
+        if ((status & TB710FU_GENI_M_CMD_DONE) == 0u) {
+            pogo_se_abort_tx(st);
+            ok = false;
+            break;
+        }
     }
-    IODelay(200);
+    IODelay((unsigned)(len * 11u + 500u));
     pogo_txen_set(st, false);
+    return ok;
 }
 
 static inline size_t pogo_uart_read_bytes(struct tb710fu_pogo_state *st, uint8_t *buf, size_t cap)
 {
     if (!st->uartReady || !buf || cap == 0u) return 0u;
-    const uint32_t sIrq = rd32(st->se7, TB710FU_GENI_S_IRQ_STATUS);
-    if (sIrq != 0u) wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, sIrq);
-
     const uint32_t status = rd32(st->se7, TB710FU_GENI_RX_FIFO_STATUS);
     const uint32_t wc = status & TB710FU_GENI_RX_WC_MASK;
-    if (wc == 0u) return 0u;
+    if (wc == 0u) {
+        if ((rd32(st->se7, TB710FU_GENI_STATUS) & TB710FU_GENI_S_STATUS_ACTIVE) == 0u) {
+            pogo_se_arm_rx(st);
+        }
+        return 0u;
+    }
 
-    const bool lastPartial = (status & TB710FU_GENI_RX_LAST) != 0u;
-    const uint32_t lastValid = (status >> TB710FU_GENI_RX_LAST_VALID_SHIFT) & TB710FU_GENI_RX_LAST_VALID_MASK;
+    uint32_t total = wc * 4u;
+    if ((status & TB710FU_GENI_RX_LAST) != 0u) {
+        uint32_t lastValid = (status >> TB710FU_GENI_RX_LAST_VALID_SHIFT) & TB710FU_GENI_RX_LAST_VALID_MASK;
+        if (lastValid == 0u) lastValid = 4u;
+        total = (wc - 1u) * 4u + lastValid;
+    }
+
     size_t got = 0u;
     for (uint32_t w = 0u; w < wc; ++w) {
         const uint32_t word = rd32(st->se7, TB710FU_GENI_RX_FIFO);
-        const uint32_t bytesInWord = (w + 1u == wc && lastPartial && lastValid != 0u) ? lastValid : 4u;
-        for (uint32_t b = 0u; b < bytesInWord; ++b) {
-            if (got < cap) buf[got++] = (uint8_t)((word >> (8u * b)) & 0xFFu);
+        for (uint32_t b = 0u; b < 4u; ++b) {
+            if (got >= total) break;
+            if (got < cap) buf[got] = (uint8_t)((word >> (8u * b)) & 0xFFu);
+            ++got;
         }
     }
+    if (got > cap) got = cap;
+
+    const uint32_t sIrq = rd32(st->se7, TB710FU_GENI_S_IRQ_STATUS);
+    if (sIrq != 0u) wr32(st->se7, TB710FU_GENI_S_IRQ_CLEAR, sIrq);
+    if ((sIrq & TB710FU_GENI_S_RX_ERR_BITS) != 0u) {
+        pogo_se_abort_rx(st);
+        pogo_se_arm_rx(st);
+    }
     return got;
+}
+
+static inline void pogo_send_cmd(struct tb710fu_pogo_state *st, const uint8_t *cmd, size_t len)
+{
+    uint8_t enc[48];
+    const size_t encLen = pogo_ppp_encode(cmd, len, (uint8_t)((++st->txSeq) & 0x7Fu), enc, sizeof(enc));
+    if (encLen > 0u && pogo_uart_write_raw(st, enc, encLen)) {
+        ++st->txFrames;
+    }
+}
+
+static inline void pogo_send_enable_seq(struct tb710fu_pogo_state *st, bool withWake)
+{
+    static const uint8_t wake[4]         = { 0x7Eu, 0x7Eu, 0x7Eu, 0x7Eu };
+    static const uint8_t powerOn[5]      = { 0x6Au, 0x03u, 0x36u, 0x01u, 0x00u };
+    static const uint8_t touchOn[5]      = { 0x6Au, 0x03u, 0x21u, 0x01u, 0x01u };
+    static const uint8_t autoSleepOff[6] = { 0x6Au, 0x04u, 0x33u, 0x02u, 0x00u, 0x00u };
+    if (withWake) {
+        (void)pogo_uart_write_raw(st, wake, sizeof(wake));
+        IOSleep(20);
+    }
+    pogo_send_cmd(st, powerOn, sizeof(powerOn));
+    IOSleep(5);
+    pogo_send_cmd(st, touchOn, sizeof(touchOn));
+    IOSleep(5);
+    pogo_send_cmd(st, autoSleepOff, sizeof(autoSleepOff));
 }
 
 static inline bool pogo_init(struct tb710fu_pogo_state *st)
 {
     memset(st, 0, sizeof(*st));
+    st->trackId = -1;
     if (!map_region(TB710FU_TLMM_BASE + (uint64_t)TB710FU_GPIO_POGO_TX * TB710FU_TLMM_GPIO_STRIDE,
                     TB710FU_TLMM_GPIO_STRIDE, st->txPin) ||
         !map_region(TB710FU_TLMM_BASE + (uint64_t)TB710FU_GPIO_POGO_RX * TB710FU_TLMM_GPIO_STRIDE,
@@ -368,22 +640,26 @@ static inline bool pogo_init(struct tb710fu_pogo_state *st)
         return false;
     }
 
-    /* GPIO62/63 -> qup1_se7 (func 1, pull-up) */
-    wr32(st->txPin, 0x0000u, (TB710FU_FUNC_QUP1_SE7 << TB710FU_TLMM_MUX_SHIFT) | 3u);
-    wr32(st->rxPin, 0x0000u, (TB710FU_FUNC_QUP1_SE7 << TB710FU_TLMM_MUX_SHIFT) | 3u);
-    /* GPIO81 plug-detect: input, pull-up (0=attached, 1=detached) */
-    wr32(st->plugPin, 0x0000u, 3u);
-    /* GPIO137 uart-wake: input, pull-up */
-    wr32(st->wakePin, 0x0000u, 3u);
-    /* GPIO100 tx-en: GPIO output low (RX mode) */
-    wr32(st->txEnPin, 0x0004u, 0u);
-    wr32(st->txEnPin, 0x0000u, (1u << 9) | (3u << 6));
+    auto cfgPin = [](const Region &r, uint32_t bits) {
+        uint32_t ctl = rd32(r, 0x0000u);
+        ctl &= ~((0xFu << 2) | (0x7u << 6) | 0x3u | (1u << 9));
+        wr32(r, 0x0000u, ctl | bits);
+    };
+    cfgPin(st->txPin, TB710FU_FUNC_QUP1_SE7 << TB710FU_TLMM_MUX_SHIFT);
+    cfgPin(st->rxPin, TB710FU_FUNC_QUP1_SE7 << TB710FU_TLMM_MUX_SHIFT);
+    cfgPin(st->plugPin, 3u);
+    cfgPin(st->wakePin, 0u);
+    wr32(st->txEnPin, 0x0004u, rd32(st->txEnPin, 0x0004u) & ~2u);
+    cfgPin(st->txEnPin, 1u << 9);
 
     st->mapped = true;
     st->attached = (rd32(st->plugPin, 0x0004u) & 1u) == 0u;
+    (void)pogo_init_rails(st);
+    IOSleep(50);
     (void)pogo_uart_init_hw(st);
-    TB710FU_LOG("pogo: GPIO81 initial=%s uart=%u\n",
-                st->attached ? "attached" : "detached", st->uartReady ? 1u : 0u);
+    TB710FU_LOG("pogo: GPIO81 initial=%s uart=%u rails=%u\n",
+                st->attached ? "attached" : "detached",
+                st->uartReady ? 1u : 0u, st->railsVoted ? 1u : 0u);
     return true;
 }
 

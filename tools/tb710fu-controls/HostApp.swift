@@ -13,6 +13,8 @@ final class TB710FUControlsModel: ObservableObject {
     private let dtwReqPath = "/Users/Shared/tb710fu_controls/dtw.req"
     private let penPath = "/Users/Shared/tb710fu_controls/pen"
     private let penReqPath = "/Users/Shared/tb710fu_controls/pen.req"
+    private let noSleepPath = "/Users/Shared/tb710fu_controls/nosleep"
+    private let noSleepReqPath = "/Users/Shared/tb710fu_controls/nosleep.req"
     private let notifyName = "com.tb710fu.controls.changed" as CFString
 
     @Published var autoBrightness: Bool = true
@@ -20,6 +22,7 @@ final class TB710FUControlsModel: ObservableObject {
     @Published var torchOn: Bool = false
     @Published var doubleTapWake: Bool = true
     @Published var penEnabled: Bool = true
+    @Published var batteryKeepAwake: Bool = false
 
     private var timer: Timer?
 
@@ -51,6 +54,7 @@ final class TB710FUControlsModel: ObservableObject {
         let torch = readFlag(torchPath, defaultValue: false)
         let dtw = readFlag(dtwPath, defaultValue: true)
         let pen = readFlag(penPath, defaultValue: true)
+        let noSleep = readFlag(noSleepPath, defaultValue: false)
         if als != autoBrightness { autoBrightness = als }
         if rot != autoRotate { autoRotate = rot }
         if torch != torchOn {
@@ -64,6 +68,10 @@ final class TB710FUControlsModel: ObservableObject {
         if pen != penEnabled {
             penEnabled = pen
             ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.pen")
+        }
+        if noSleep != batteryKeepAwake {
+            batteryKeepAwake = noSleep
+            ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.nosleep")
         }
     }
 
@@ -100,6 +108,13 @@ final class TB710FUControlsModel: ObservableObject {
         writeFlag(penReqPath, value)
         ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.pen")
     }
+
+    func setBatteryKeepAwake(_ value: Bool) {
+        batteryKeepAwake = value
+        writeFlag(noSleepPath, value)
+        writeFlag(noSleepReqPath, value)
+        ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.nosleep")
+    }
 }
 
 @main
@@ -127,6 +142,10 @@ struct TB710FUControlsApp: App {
             Toggle("手写笔", isOn: Binding(
                 get: { model.penEnabled },
                 set: { model.setPenEnabled($0) }
+            ))
+            Toggle("电池防休眠", isOn: Binding(
+                get: { model.batteryKeepAwake },
+                set: { model.setBatteryKeepAwake($0) }
             ))
             Divider()
             Button("刷新状态") {

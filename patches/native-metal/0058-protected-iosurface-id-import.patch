@@ -1,0 +1,94 @@
+Subject: [TB710FU] Import protected non-CPU-mappable IOSurfaces by kernel IOSurfaceID
+
+When an app displays protected content (e.g. Telegram protected media), WindowServer
+switches its 3200x2000 BGRA display swapchain to a protected IOSurface whose
+IOSurfaceGetBaseAddress() returns NULL despite valid allocSize/bpr/dimensions.
+Patch 0029 previously fell back to a detached owned MTLTexture to avoid aborting
+WindowServer, causing WindowServer to render into the detached texture while
+GopDisplay scanned out the unwritten zeroed real IOSurface (solid black screen).
+
+Encode the IOSurfaceID into a 4 KiB-aligned magic handle (0x5349_0000_0000_0000 |
+(sid << 12)) so kernel NativeAdrenoMemory::importTask resolves the real
+IOMemoryDescriptor via IOSurfaceRoot::lookupSurface(sid, current_task()) while
+preserving task isolation. Disable UBWC4 companion promotion for these surfaces so
+rendering lands directly in the real linear backing scanned out by GopDisplay.
+
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index 62e1f38..d8cd873 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -7372,10 +7372,14 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+     BOOL queriedVmObjId = NO;
+     uint64_t reqVmObjId = 0ULL;
+     uint64_t reqVmObjOff = 0ULL;
++    const BOOL reqIsProtectedSurfId =
++        ((pageAlignedBase & 0xFFFF000000000000ULL) == 0x5349000000000000ULL);
+     auto ensureReqVmObjId = [&]() -> uint64_t {
+         if (!queriedVmObjId) {
+             queriedVmObjId = YES;
+-            (void)nm_v2_query_vm_object_identity(pageAlignedBase, totalPinBytes, &reqVmObjId, &reqVmObjOff);
++            if (!reqIsProtectedSurfId) {
++                (void)nm_v2_query_vm_object_identity(pageAlignedBase, totalPinBytes, &reqVmObjId, &reqVmObjOff);
++            }
+         }
+         return reqVmObjId;
+     };
+@@ -7396,7 +7400,11 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+         for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+             if (!r || r->_state != NMV2IoSurfaceRootStateActive) continue;
+             const uint64_t rEnd = r->_pageAlignedBase + r->_totalPinBytes;
+-            const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd) ||
++            const BOOL rIsProtectedSurfId =
++                ((r->_pageAlignedBase & 0xFFFF000000000000ULL) == 0x5349000000000000ULL);
++            const BOOL vaOverlaps = (!reqIsProtectedSurfId && !rIsProtectedSurfId) &&
++                                    (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd);
++            const BOOL overlaps = vaOverlaps ||
+                                   (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
+             if (!overlaps) continue;
+             if ((r->_gpuAccessMask & 2u) != 0u) {
+@@ -7448,7 +7456,11 @@ static inline uint64_t nm_v2_air_compiler_idle_teardown_ns(void) {
+         for (NMV2IoSurfaceRoot *r in _liveIoSurfaceRoots) {
+             if (!r) continue;
+             const uint64_t rEnd = r->_pageAlignedBase + r->_totalPinBytes;
+-            const BOOL overlaps = (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd) ||
++            const BOOL rIsProtectedSurfId =
++                ((r->_pageAlignedBase & 0xFFFF000000000000ULL) == 0x5349000000000000ULL);
++            const BOOL vaOverlaps = (!reqIsProtectedSurfId && !rIsProtectedSurfId) &&
++                                    (r->_pageAlignedBase < reqEnd && pageAlignedBase < rEnd);
++            const BOOL overlaps = vaOverlaps ||
+                                   (iosurfaceId != 0u && r->_iosurfaceId == iosurfaceId);
+             if (r->_state == NMV2IoSurfaceRootStateIdle) {
+                 const BOOL expired = nm_v2_iosurface_idle_root_expired(r, nowNs, !overlaps);
+@@ -42513,6 +42525,23 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+     }
+     IOSurfaceUnlock(iosurface, lockOpts, nullptr);
+ 
++    // TB710FU: Protected / non-CPU-mappable IOSurfaces (e.g. WindowServer DRM/privacy swapchains)
++    // report base=0x0 with valid allocSize/bpr/geometry. Encode IOSurfaceID with magic prefix
++    // 0x5349 ('IS') so kernel NativeAdrenoMemory::importTask resolves the IOSurface's real
++    // IOMemoryDescriptor via IOSurfaceRoot::lookupSurface(sid, current_task()) instead of falling
++    // back to a detached owned texture (which leaves scanout black).
++    BOOL protectedSurfaceIdImport = NO;
++    if (!surfBase && allocSize > 0 && bpr > 0 && planeWidth > 0 && planeHeight > 0 &&
++        planeCount <= 1 && plane == 0 && !bindBiPlanarYCbCr && (bpr & 63u) == 0u) {
++        const uint32_t protSid = IOSurfaceGetID(iosurface);
++        if (protSid != 0u) {
++            const uint64_t magicAddr = 0x5349000000000000ULL | ((uint64_t)protSid << 12);
++            surfBase = (void *)(uintptr_t)magicAddr;
++            planeBase = surfBase;
++            protectedSurfaceIdImport = YES;
++        }
++    }
++
+     if (!surfBase || !planeBase || allocSize == 0 || bpr == 0 || planeWidth == 0 || planeHeight == 0) {
+         uint32_t purgeState = 0xFFFFFFFFu;
+         const kern_return_t purgeKr = IOSurfaceSetPurgeable(iosurface, kIOSurfacePurgeableKeepCurrent, &purgeState);
+@@ -42722,7 +42751,7 @@ static inline BOOL nm_v2_validate_iosurface_plane_rows(size_t pBpr,
+                               (desc.width==3200u && desc.height==2000u && bpr==12800u);
+         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
+         const BOOL geomUbwcScanoutEligible =
+-            (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
++            (!protectedSurfaceIdImport && ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&
+              (fmt == NM_FMT_BGRA8_UNORM || fmt == NM_FMT_BGRA8_UNORM_SRGB) &&
+              bpr <= UINT16_MAX && !(bpr&63u) && headSlack == 0ULL && planeOffsetFromPage == 0ULL &&
+              desc.width==IOSurfaceGetWidth(iosurface) && desc.height==IOSurfaceGetHeight(iosurface));

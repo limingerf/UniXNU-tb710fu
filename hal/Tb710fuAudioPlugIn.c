@@ -44,9 +44,11 @@ static io_connect_t gConnect = 0;
 static Tb710fuAudioSharedHeader *gShared = NULL;
 static uint8_t *gChunksBase = NULL;
 static UInt32 gIoUsers = 0;
-static Float32 gVolumeScalar = 0.85f;
+/* There is no output state to migrate from older, volatile-only versions. */
+static Float32 gVolumeScalar = 0.0f;
 static Float32 gInVolumeScalar = 0.85f;
-static UInt32 gMuted = 0;
+static UInt32 gMuted = 1;
+static pthread_mutex_t gStorageLock = PTHREAD_MUTEX_INITIALIZER;
 static Float64 gHostTicksPerFrame = 0.0;
 static uint64_t gAnchorHost = 0;
 static uint64_t gZeroSeed = 1;
@@ -233,6 +235,80 @@ static Float32 dbToScalar(Float32 db)
     return powf(10.0f, db / 40.0f);
 }
 
+#define kOutputStateKey CFSTR(kDeviceUID ".output.v1")
+
+/* CoreAudio owns persistent storage. Reject incomplete pairs rather than combining a
+ * saved volume with a guessed mute flag. Access the host only outside gLock. */
+static void loadOutputState(AudioServerPlugInHostRef host, Float32 *volume, UInt32 *mute)
+{
+    CFPropertyListRef saved = NULL;
+    *volume = 0.0f;
+    *mute = 1;
+    if (!host || !host->CopyFromStorage) return;
+    OSStatus rc = host->CopyFromStorage(host, kOutputStateKey, &saved);
+    if (!saved) return;
+    if (rc == kAudioHardwareNoError && CFGetTypeID(saved) == CFDictionaryGetTypeID()) {
+        CFTypeRef v = CFDictionaryGetValue(saved, CFSTR("volume"));
+        CFTypeRef m = CFDictionaryGetValue(saved, CFSTR("muted"));
+        Float64 value;
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID() &&
+            m && CFGetTypeID(m) == CFBooleanGetTypeID() &&
+            CFNumberGetValue(v, kCFNumberFloat64Type, &value) &&
+            isfinite(value) && value >= 0.0 && value <= 1.0) {
+            *volume = (Float32)value;
+            *mute = CFBooleanGetValue(m);
+        }
+    }
+    CFRelease(saved);
+}
+
+static OSStatus saveOutputState(void)
+{
+    /* Snapshot after taking the writer lock so a late setter cannot persist an
+     * older slider position. Neither this lock nor storage is on the I/O path. */
+    pthread_mutex_lock(&gStorageLock);
+    pthread_mutex_lock(&gLock);
+    AudioServerPlugInHostRef host = gHost;
+    Float32 volume = gVolumeScalar;
+    UInt32 mute = gMuted;
+    pthread_mutex_unlock(&gLock);
+
+    OSStatus rc = kAudioHardwareUnspecifiedError;
+    CFNumberRef v = CFNumberCreate(NULL, kCFNumberFloat32Type, &volume);
+    if (v) {
+        const void *keys[] = {CFSTR("volume"), CFSTR("muted")};
+        const void *values[] = {v, mute ? kCFBooleanTrue : kCFBooleanFalse};
+        CFDictionaryRef pair = CFDictionaryCreate(NULL, keys, values, 2,
+            &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+        if (pair) {
+            if (host && host->WriteToStorage) {
+                rc = host->WriteToStorage(host, kOutputStateKey, pair);
+                if (rc != kAudioHardwareNoError)
+                    rc = host->WriteToStorage(host, kOutputStateKey, pair);
+            }
+            CFRelease(pair);
+        }
+        CFRelease(v);
+    }
+    pthread_mutex_unlock(&gStorageLock);
+    return rc;
+}
+
+/* Called with gLock held. Never lift mute until the kernel has accepted the gain. */
+static int applyOutputStateLocked(void)
+{
+    int32_t db = (int32_t)lrintf(scalarToDb(gVolumeScalar));
+    if ((!gMuted || callScalar1(kTb710fuAudioSetMute, 1)) &&
+        callScalar1(kTb710fuAudioSetVolume, (uint64_t)(int64_t)db) &&
+        (gMuted || callScalar1(kTb710fuAudioSetMute, 0)))
+        return 1;
+    /* A stream may already be playing. If the mute control itself failed,
+     * request maximum digital attenuation through the independent gain path. */
+    if (!callScalar1(kTb710fuAudioSetMute, 1))
+        (void)callScalar1(kTb710fuAudioSetVolume, (uint64_t)(int64_t)-96);
+    return 0;
+}
+
 /* ---- COM / AudioServerPlugInDriverInterface ---- */
 
 static HRESULT STDMETHODCALLTYPE QueryInterface(void *driver, REFIID uuid, LPVOID *out)
@@ -253,10 +329,16 @@ static ULONG STDMETHODCALLTYPE Release(void *driver) { (void)driver; return atom
 static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host)
 {
     (void)driver;
+    Float32 volume;
+    UInt32 mute;
+    loadOutputState(host, &volume, &mute);
     pthread_mutex_lock(&gLock);
     gHost = host;
+    gVolumeScalar = volume;
+    gMuted = mute;
     initTimebase();
-    (void)connectService();
+    /* The device may still be starting. StartIO retries before enabling playback. */
+    if (connectService() == 0) (void)applyOutputStateLocked();
     pthread_mutex_unlock(&gLock);
     return kAudioHardwareNoError;
 }
@@ -835,6 +917,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
     }
     if ((obj == kObjVolume || obj == kObjInVolume) && inSize == sizeof(Float32)) {
         Float32 val = *(const Float32 *)inData;
+        if (!isfinite(val)) return kAudioHardwareIllegalOperationError;
         pthread_mutex_lock(&gLock);
         Float32 *slot = (obj == kObjInVolume) ? &gInVolumeScalar : &gVolumeScalar;
         if (addr->mSelector == kAudioLevelControlPropertyScalarValue) {
@@ -845,25 +928,26 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
             pthread_mutex_unlock(&gLock);
             return kAudioHardwareUnknownPropertyError;
         }
-        if (obj == kObjVolume) {
-            int32_t db = (int32_t)lrintf(scalarToDb(gVolumeScalar));
-            callScalar1(kTb710fuAudioSetVolume, (uint64_t)(int64_t)db);
+        if (obj == kObjInVolume) {
+            pthread_mutex_unlock(&gLock);
+            return kAudioHardwareNoError;
         }
-        pthread_mutex_unlock(&gLock);
-        return kAudioHardwareNoError;
-    }
-    if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue && inSize == sizeof(UInt32)) {
+    } else if (obj == kObjMute && addr->mSelector == kAudioBooleanControlPropertyValue && inSize == sizeof(UInt32)) {
         pthread_mutex_lock(&gLock);
         gMuted = (*(const UInt32 *)inData) ? 1u : 0u;
-        callScalar1(kTb710fuAudioSetMute, gMuted);
-        pthread_mutex_unlock(&gLock);
-        return kAudioHardwareNoError;
-    }
-    if (obj == kObjInDataSource && addr->mSelector == kAudioSelectorControlPropertyCurrentItem && inSize == sizeof(UInt32)) {
+    } else if (obj == kObjInDataSource && addr->mSelector == kAudioSelectorControlPropertyCurrentItem && inSize == sizeof(UInt32)) {
         if (*(const UInt32 *)inData != kInDataSourceID) return kAudioHardwareIllegalOperationError;
         return kAudioHardwareNoError;
+    } else {
+        return kAudioHardwareUnsupportedOperationError;
     }
-    return kAudioHardwareUnsupportedOperationError;
+    /* A setter may arrive before the device has appeared. Keep the requested
+     * state in that case and apply it when StartIO establishes the connection. */
+    int applied = !gShared || applyOutputStateLocked();
+    if (!applied) gMuted = 1;
+    pthread_mutex_unlock(&gLock);
+    OSStatus saved = saveOutputState();
+    return applied ? saved : kAudioHardwareUnspecifiedError;
 }
 
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientId)
@@ -873,8 +957,11 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
     traceCall(kTraceStartIO);
     pthread_mutex_lock(&gLock);
     initTimebase();
-    (void)connectService();
     if (gIoUsers == 0) {
+        if (connectService() != 0 || !applyOutputStateLocked()) {
+            pthread_mutex_unlock(&gLock);
+            return kAudioHardwareNotRunningError;
+        }
         gAnchorHost = mach_absolute_time();
         gZeroSeed++;
         gStagingChunk = gShared ? (gShared->produced % TB710FU_AUDIO_CHUNKS) : 0;
@@ -882,7 +969,12 @@ static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 
         gCapActive = 0;
         gCapFrames = 0;
         micDspReset();
-        callScalar1(kTb710fuAudioStart, 1);
+        if (!callScalar1(kTb710fuAudioStart, 1)) {
+            /* The user client records the stream mask even on a failed start. */
+            (void)callScalar1(kTb710fuAudioStop, 1);
+            pthread_mutex_unlock(&gLock);
+            return kAudioHardwareNotRunningError;
+        }
     }
     gIoUsers++;
     pthread_mutex_unlock(&gLock);

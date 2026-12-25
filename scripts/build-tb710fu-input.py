@@ -57,9 +57,10 @@ CPP_SOURCES = [PACKAGE / name for name in (
 )]
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuStandby.h', 'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
-    'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h',
+    'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h', 'Tb710fuPogo.h',
     'Tb710fuBacklightCore.h', 'Tb710fuBacklightControl.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
+    'Opd2515TouchProto.h', 'Opd2515TouchGesture.h', 'Opd2515KbdProto.h',
 )]
 
 # The table is generated from this image; check-tb710fu-input-host.py re-proves it.
@@ -413,7 +414,10 @@ def main():
     archive.unlink(missing_ok=True)
     objects, commands = [], {}
     xnu = tree / '.cache/xnu-work'
-    includes = [PACKAGE, tree / 'refer/Tb710fuArmCpu', xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
+    armcpu_dir = tree / 'refer/Tb710fuArmCpu'
+    if not armcpu_dir.exists():
+        armcpu_dir = (tree / 'components.toml').resolve().parent / 'out/feeds/ArmCpu-55c46b3e'
+    includes = [PACKAGE, armcpu_dir, xnu / 'osfmk', xnu / 'libkern', xnu / 'bsd']
 
     for source in C_SOURCES + BSD_SOURCES:
         output = OUT / (source.stem + '.o')

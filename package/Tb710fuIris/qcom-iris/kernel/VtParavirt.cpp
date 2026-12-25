@@ -38,6 +38,7 @@
 #include <sys/errno.h>
 #include <sys/sysctl.h>
 
+extern "C" int iris_avd_attach(int);
 extern kmod_info_t g_kernel_kmod_info;
 static IOBufferMemoryDescriptor *capture;
 extern "C" {
@@ -358,6 +359,19 @@ static int vt_paravirt_sysctl(struct sysctl_oid *oidp, void *, int, struct sysct
 }
 
 static struct sysctl_oid vt_paravirt_oid;
+static struct sysctl_oid iris_avd_oid;
+
+// Report automatic registration and allow a root-only manual request
+// when automatic registration was disabled for this boot.
+static int iris_avd_sysctl(struct sysctl_oid *oidp, void *, int, struct sysctl_req *req) {
+    int value = iris_avd_attach(0);
+    const int error = sysctl_handle_int(oidp, &value, 0, req);
+    if (error || !req->newptr) return error;
+    if (value != 1) return EINVAL;
+    if (vt_paravirt_stage != 2) return ENXIO;
+    const int state = iris_avd_attach(1);
+    return state == 1 ? 0 : state == 2 ? EBUSY : EIO;
+}
 
 // Registers the classes in their own OSMetaClass module load (the static initializer staged for this call, as the other board
 // classes are) and the sysctl, and with vt-paravirt=1 publishes the service.
@@ -383,5 +397,20 @@ int vt_paravirt_attach(void) {
     sysctl_register_oid(&vt_paravirt_oid);
     uint32_t enabled = 1;   // vt-paravirt=0 leaves VideoToolbox its own codecs
     PE_parse_boot_argn("vt-paravirt", &enabled, sizeof enabled);
-    return enabled ? publish() : 0;
+    iris_avd_oid.oid_parent = &sysctl__kern_children;
+    iris_avd_oid.oid_number = OID_AUTO;
+    iris_avd_oid.oid_kind = int(CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2);
+    iris_avd_oid.oid_name = "tb710fu_iris33_avd";
+    iris_avd_oid.oid_handler = iris_avd_sysctl;
+    iris_avd_oid.oid_fmt = "I";
+    iris_avd_oid.oid_descr = "Iris33 clear AVD registration state";
+    iris_avd_oid.oid_version = SYSCTL_OID_VERSION;
+    sysctl_register_oid(&iris_avd_oid);
+    if (!enabled) return 0;
+    const int result = publish();
+    uint32_t native = 1;
+    PE_parse_boot_argn("tb710fu-iris33-avd", &native, sizeof native);
+    // Preserve the PV transport if there is no suitable Metal provider.
+    if (!result && native) iris_avd_attach(1);
+    return result;
 }

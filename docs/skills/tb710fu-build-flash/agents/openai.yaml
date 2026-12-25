@@ -1,0 +1,4 @@
+interface:
+  display_name: "TB710FU 构建与刷写"
+  short_description: "构建和验证 macOS 内核，安全更新 TB710FU 的 B 槽并实测"
+  default_prompt: "使用 $tb710fu-build-flash 检查当前 TB710FU 构建与镜像基线，先报告可执行阶段。"

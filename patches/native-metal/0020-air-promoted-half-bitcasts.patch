@@ -1,0 +1,67 @@
+--- a/cpp/air-to-nir/src/air_to_nir.cpp
++++ b/cpp/air-to-nir/src/air_to_nir.cpp
+@@ -3716,2 +3716,27 @@
+             case 11: // BitCast
++                // AIR bitcasts preserve the storage width, even when half
++                // arithmetic uses float SSA. Round before packing, and only
++                // promote after unpacking the destination half lanes.
++                if (!opts_.allow_fp16) {
++                    auto half_type = [&](uint32_t id) {
++                        if (id >= cur_mod_->types.size()) return false;
++                        const auto &t = cur_mod_->types[id];
++                        if (t.kind != TypeKind::Vector) return t.kind == TypeKind::Half;
++                        return t.elem_type < cur_mod_->types.size() &&
++                               cur_mod_->types[t.elem_type].kind == TypeKind::Half;
++                    };
++                    const bool from_half = half_type(src.type_id);
++                    const bool to_half = half_type(dst_tid);
++                    if (from_half || to_half) {
++                        const unsigned from_bits = from_half ? 16u : sbs;
++                        const unsigned to_bits = to_half ? 16u : dbs;
++                        if (s->num_components * from_bits != dnc * to_bits ||
++                            (from_half && sbs != 32 && sbs != 16))
++                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "invalid half bitcast width");
++                        if (from_half && sbs == 32) s = nir_f2f16(&b_, s);
++                        if (from_bits != to_bits) s = nir_bitcast_vector(&b_, s, to_bits);
++                        out.ssa = to_half ? nir_f2f32(&b_, s) : s;
++                        return true;
++                    }
++                }
+                 if (s->num_components == dnc && sbs == dbs) {
+@@ -3723,7 +3748,2 @@
+                     return true;
+-                }
+-                // Handle promoted half bitcast (e.g. half <-> i16 when allow_fp16=false)
+-                if (!opts_.allow_fp16 && s->num_components == dnc) {
+-                    if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
+-                    if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
+                 }
+--- a/cpp/air-to-nir/src/air_to_nir_cabi.cpp
++++ b/cpp/air-to-nir/src/air_to_nir_cabi.cpp
+@@ -38,9 +38,9 @@
+ constexpr const char *kRevisionAliasRtPre =
+-    "air-to-nir-v34-a750r3-up67-f16subnorm-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16pack2-aliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtPre =
+-    "air-to-nir-v34-a750r3-up67-f16subnorm-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16pack2-noaliasrt-preimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-f16subnorm-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16pack2-aliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+ constexpr const char *kRevisionNoAliasRtNoPre =
+-    "air-to-nir-v34-a750r3-up67-f16subnorm-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
++    "air-to-nir-v34-a750r3-up67-f16pack2-noaliasrt-nopreimm+mesa-85fda3b36405bcaea8bffc64aa4f2651dc90770d";
+
+@@ -353,2 +353,12 @@
+     const bool no_pre = preamble_consts_disabled();
++    // An explicit FP16 override must not populate the normal shader cache.
++    const char *force = std::getenv("NM_AIR_FORCE_FP16");
++    if (force && *force && *force != '0') {
++        static const std::string alias_pre = std::string(kRevisionAliasRtPre) + "-force16";
++        static const std::string no_alias_pre = std::string(kRevisionNoAliasRtPre) + "-force16";
++        static const std::string alias = std::string(kRevisionAliasRtNoPre) + "-force16";
++        static const std::string no_alias_rev = std::string(kRevisionNoAliasRtNoPre) + "-force16";
++        if (no_pre) return no_alias ? no_alias_rev.c_str() : alias.c_str();
++        return no_alias ? no_alias_pre.c_str() : alias_pre.c_str();
++    }
+     if (no_pre) return no_alias ? kRevisionNoAliasRtNoPre : kRevisionAliasRtNoPre;

@@ -22,6 +22,7 @@ evidence = [{ kind = "source", reference = "board.toml", result = "Defines the c
 
 [[area]]
 id = "firmware"
+historical = true
 status = "host-verified"
 components = ["DarwinBoot"]
 paths = ["uefi/**", "firmware/**", "proprietary-files.txt", "scripts/*firmware*", "scripts/*bootimg*"]
@@ -64,6 +65,7 @@ evidence = [{ kind = "source", reference = "docs/HARDWARE.md", result = "Separat
 
 [[area]]
 id = "usb"
+historical = true
 status = "host-verified"
 components = []
 paths = ["package/Kit.toml", "package/Tb710fuUsbCdc/**", "scripts/check_usb_cdc_protocol.py", "scripts/build-tb710fu-cdc-log.py", "patches/xnu/0010-tb710fu-cdc-kernel-log-tap.patch", "tests/usb_cdc_protocol_test.c", "docs/USB_CDC_PORT.md", "scripts/check_usb_cdc_hardware.py", "scripts/check_usb_cdc_transport.py", "tools/verify_cdc_integration.py", "patches/xnu/0012-tb710fu-cdc-start.patch"]
@@ -79,6 +81,7 @@ evidence = [{ kind = "host", reference = "tests/usb_cdc_protocol_test.c", comman
 
 [[area]]
 id = "storage"
+historical = true
 status = "host-verified"
 components = []
 paths = ["package/*Ufs*", "package/Source*.cpp", "package/Tb710fuSourceStorage/**", "scripts/*ufs*", "scripts/*storage*", "scripts/*userdata*", "scripts/*root*", "tools/verify_storage_integration.py", "patches/ufs/**", "feeds.toml", "docs/UFS_PORT.md", "docs/evidence/ufs-gpt-lba1-twrp.json"]
@@ -217,6 +220,7 @@ evidence = [{ kind = "source", reference = "docs/HARDWARE.md", result = "Identif
 
 [[area]]
 id = "power"
+historical = true
 status = "host-verified"
 components = ["battery-manager codec (PMIC GLINK client 32778, this board's property numbers)", "IOPMPowerSource provider with AdapterDetails"]
 paths = ["package/*Power*", "package/*Battery*", "package/*Rpmh*", "scripts/*power*", "scripts/*battery*", "tests/*battmgr*"]
@@ -231,6 +235,7 @@ evidence = [{ kind = "source", reference = "docs/HARDWARE.md", result = "Documen
 
 [[area]]
 id = "packaging"
+historical = true
 status = "host-verified"
 components = ["XnuPrelink"]
 paths = ["tools/ci_kernel.py", "tools/package_source_storage.py", "tools/test_package_source_storage.py", "scripts/package*", "scripts/*payload*", "scripts/*image*", "patches/**", "tools/verify_reporter_transform.py", "tools/test_reporter_transform.py"]
@@ -246,6 +251,7 @@ evidence = [{ kind = "source", reference = "upstream.lock.json", result = "Pins 
 
 [[area]]
 id = "diagnostics"
+historical = true
 status = "planned"
 components = []
 paths = ["package/Tb710fuLiveLog/**", "scripts/*live*", "scripts/check_ramoops_snapshot.py", "tests/live_xnu_adapter_test.c", "tests/live_console_capture_test.c", "tests/ramoops_snapshot_test.c", "tools/*live_log*", "tools/*standard_bands*", "hardware.toml", "docs/**", "diagnostics/**", "patches/xnu/0006*", "patches/xnu/0009*", "patches/xnu/README.md", "patches/xnu/series", "tools/github_admin.py", "tools/check-*", "tools/check_*", "tools/package_kernel_diagnostic.py", "tools/prepare_early_report.py", "tools/sign_kernel_probe_pair.py", "tools/verify_kernel.py", "scripts/read-*", "scripts/probe-*", "unixnu.lock"]

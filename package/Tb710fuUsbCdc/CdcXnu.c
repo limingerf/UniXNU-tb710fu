@@ -84,6 +84,8 @@ extern void tb710fu_a750_start(void)
     __attribute__((weak_import));
 extern void tb710fu_a750_report(void)
     __attribute__((weak_import));
+extern void tb710fu_a750_cmd(const char *arg)
+    __attribute__((weak_import));
 extern void tb710fu_backlight_report(void)
     __attribute__((weak_import));
 extern void tb710fu_battery_report(void)
@@ -118,6 +120,8 @@ extern int tb710fu_backlight_set_level(uint32_t level)
 extern void tb710fu_input_report(void)
     __attribute__((weak_import));
 extern void tb710fu_input_type(const char *text)
+    __attribute__((weak_import));
+extern void tb710fu_cpufreq_start(void)
     __attribute__((weak_import));
 extern void tb710fu_cpufreq_report(void)
     __attribute__((weak_import));
@@ -1018,8 +1022,10 @@ static void cdc_exec_pending_cmd(void)
         else cdc_log("TB710FU FRAME error reason=unavailable\n");
         return;
     } else if (cmd == 13u) {
+        const char *arg = gRxArg[0] != '\0' ? gRxArg : NULL;
         cdc_log("TB710FU CDC: cmd=gpu\n");
-        if (tb710fu_a750_report) tb710fu_a750_report();
+        if (arg && tb710fu_a750_cmd) tb710fu_a750_cmd(arg);
+        else if (tb710fu_a750_report) tb710fu_a750_report();
         else cdc_log("TB710FU SHELL: gpu unavailable\n");
         return;
     } else if (cmd == 14u) {
@@ -1682,6 +1688,14 @@ static unsigned gDisplayThreadStarted;
  * after CDC start, tb710fu-gop-settle=<ms> overrides) before calling
  * native_tb710fu_gop_display_start(). 0 means "not armed yet". */
 static uint64_t gDisplaySafeStart;
+static volatile uint32_t gRootReady;
+
+void tb710fu_cdc_notify_root_ready(void)
+{
+    if (__atomic_exchange_n(&gRootReady, 1u, __ATOMIC_ACQ_REL) == 0u) {
+        thread_wakeup((event_t)&gRootReady);
+    }
+}
 
 static void cdc_display_thread(void *argument, wait_result_t wait_result)
 {
@@ -1693,17 +1707,39 @@ static void cdc_display_thread(void *argument, wait_result_t wait_result)
            (unsigned long long)gCdc.controller.setup_requests,
            (unsigned long long)gCdc.controller.transmitted);
     /* Sleepable hold on this low-priority thread only: the poll loop keeps
-     * answering EP0 and streaming COM5 while the settle window runs out. */
-    if (gDisplaySafeStart != 0) {
+     * answering EP0 and streaming COM5 while waiting for root/boot-policy
+     * readiness (with gDisplaySafeStart as a safety ceiling). */
+    const uint64_t wait_start = mach_absolute_time();
+    if (gDisplaySafeStart != 0 && !__atomic_load_n(&gRootReady, __ATOMIC_ACQUIRE)) {
         const uint64_t now = mach_absolute_time();
         if (now < gDisplaySafeStart) {
             uint64_t remaining_ns = 0;
             absolutetime_to_nanoseconds(gDisplaySafeStart - now, &remaining_ns);
-            cdc_log("TB710FU CDC: GopDisplay holding %llu ms for the post-root settle window\n",
+            cdc_log("TB710FU CDC: GopDisplay waiting for root-ready (max %llu ms)\n",
                    (unsigned long long)(remaining_ns / NSEC_PER_MSEC));
-            (void)assert_wait_deadline((event_t)&gDisplaySafeStart, THREAD_UNINT, gDisplaySafeStart);
-            thread_block(THREAD_CONTINUE_NULL);
+            if (assert_wait_deadline((event_t)&gRootReady, THREAD_UNINT, gDisplaySafeStart) == THREAD_WAITING) {
+                if (__atomic_load_n(&gRootReady, __ATOMIC_ACQUIRE)) {
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                } else {
+                    (void)thread_block(THREAD_CONTINUE_NULL);
+                }
+            }
         }
+    }
+    const unsigned root_ready = __atomic_load_n(&gRootReady, __ATOMIC_ACQUIRE);
+    uint64_t waited_ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - wait_start, &waited_ns);
+    if (root_ready) {
+        /* Brief post-root settle so load_init_program -> ASP: AMFI finishes cleanly. */
+        uint64_t post_dl = 0;
+        clock_interval_to_deadline(250u, NSEC_PER_MSEC, &post_dl);
+        (void)assert_wait_deadline((event_t)&gDisplaySafeStart, THREAD_UNINT, post_dl);
+        (void)thread_block(THREAD_CONTINUE_NULL);
+        cdc_log("TB710FU CDC: GopDisplay woke on root-ready (waited %llu ms + 250 ms post-root)\n",
+               (unsigned long long)(waited_ns / NSEC_PER_MSEC));
+    } else {
+        cdc_log("TB710FU CDC: GopDisplay proceeding on settle ceiling (%llu ms)\n",
+               (unsigned long long)(waited_ns / NSEC_PER_MSEC));
     }
     if (tb710fu_a750_start) {
         cdc_log("TB710FU CDC: invoking A750 GPU bring-up before GopDisplay\n");
@@ -1742,73 +1778,16 @@ static int cdc_queue_display_thread(const char *reason)
 }
 
 /*
- * When the display may run. The one rule this port must never break: COM5 is
- * open and has already streamed live log bytes before any GopDisplay code
- * executes, so a fault there is visible instead of silent. Three gates, in
- * order:
- *   1. host opened the port (configured && dtr), then 500 ms and at least
- *      one byte retired to the host since the open - the drain proves the
- *      channel is not just enumerated but live;
- *   2. the same open without a live drain: after 3 s start anyway, so a TX
- *      quirk cannot keep the display down forever;
- *   3. no host: every USB event re-arms an 8 s fallback, so a static
- *      enumeration (Windows takes ~20 s on this board) is never preempted,
- *      while a truly headless boot still gets the display after 8 s.
- * Passing this gate only queues the thread; cdc_display_thread() then still
- * waits for gDisplaySafeStart (the post-AMFI/post-root settle window), so an
- * early host drain can no longer start the display before launchd's dyld
- * shared-cache pager window is past.
+ * Display thread is queued immediately once cdc_prepare() finishes (below
+ * MAXPRI_KERNEL so COM5 still enumerates in parallel). cdc_display_thread()
+ * still honours gDisplaySafeStart (tb710fu-gop-settle, default 2 s in
+ * board.toml) without blocking 8+ s waiting for a host DTR open.
  */
-static uint64_t gDisplayFallback;
-static uint64_t gDisplayProgress;
-static uint64_t gDisplayHostOpen;
-static uint64_t gDisplayDrainBaseline;
-static uint64_t gDisplayDrainDeadline;
-static uint64_t gDisplayDrainStalled;
-
-static void cdc_display_gate(void)
-{
-    if (gDisplayThreadStarted) return;
-    const struct tb710fu_dwc3 *c = &gCdc.controller;
-    const uint64_t now = mach_absolute_time();
-    const uint64_t progress = c->events + c->setup_requests +
-                              (c->connected ? 0x100000000ull : 0ull);
-    if (progress != gDisplayProgress) {
-        gDisplayProgress = progress;
-        clock_interval_to_deadline(8000u, NSEC_PER_MSEC, &gDisplayFallback);
-    }
-    if (c->configured && c->dtr) {
-        if (gDisplayHostOpen == 0) {
-            gDisplayHostOpen = now ? now : 1u;
-            gDisplayDrainBaseline = c->transmitted;
-            clock_interval_to_deadline(500u, NSEC_PER_MSEC, &gDisplayDrainDeadline);
-            clock_interval_to_deadline(3000u, NSEC_PER_MSEC, &gDisplayDrainStalled);
-            cdc_log("TB710FU CDC: COM5 opened (dtr=1), holding GopDisplay until a live drain\n");
-            cdc_checkpoint("cdcdtro");
-            return;
-        }
-        if (c->transmitted != gDisplayDrainBaseline && now >= gDisplayDrainDeadline) {
-            cdc_log("TB710FU CDC: COM5 drained %llu live bytes, queueing GopDisplay (settle window applies)\n",
-                   (unsigned long long)(c->transmitted - gDisplayDrainBaseline));
-            cdc_queue_display_thread("dtr-drain");
-            return;
-        }
-        if (now >= gDisplayDrainStalled) {
-            cdc_log("TB710FU CDC: COM5 has not drained a byte in 3 s, queueing GopDisplay (settle window applies)\n");
-            cdc_queue_display_thread("dtr-nodrain");
-        }
-        return;
-    }
-    gDisplayHostOpen = 0;
-    if (now >= gDisplayFallback) {
-        cdc_log("TB710FU CDC: no host open in the fallback window (cfg=%u conn=%u)\n",
-               (unsigned)c->configured, (unsigned)c->connected);
-        cdc_queue_display_thread(c->configured ? "configured-nodtr" : "no-host");
-    }
-}
 
 static volatile uint32_t gCdcHostYield = 0;
 static volatile uint32_t gCdcHostPaused = 0;
+static volatile uint32_t gCdcSleepPause = 0;
+static volatile uint32_t gCdcSleepPaused = 0;
 static volatile uint32_t gCdcWorkerStopped = 0;
 
 static void cdc_worker(void *argument, wait_result_t wait_result)
@@ -1935,55 +1914,103 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                "and host DTR\n",
                (unsigned long long)gReport.dma_physical, (unsigned)gReport.dma_bytes);
         cdc_checkpoint("cdcready");
-        /* Never start the display on this thread and never before the host
-         * owns a live COM5. The poll loop below starts first and answers EP0,
-         * so COM5 enumerates on the host; cdc_display_gate() hands the display
-         * to cdc_display_thread only after the port is open (configured &&
-         * dtr) and has streamed live log bytes for 500 ms, and that thread
-         * still waits out gDisplaySafeStart before any display code runs.
-         * Anything that stops inside GopDisplay after that point is visible
-         * on an already streaming COM5 and through tb710fu_cdc_panic_loop(). */
-        clock_interval_to_deadline(8000u, NSEC_PER_MSEC, &gDisplayFallback);
-        gDisplayProgress = gCdc.controller.events + gCdc.controller.setup_requests;
+        /* Queue the display thread immediately now that UFS + CDC SMMU routes
+         * are settled, instead of holding 8 s for a host COM5 DTR open. The
+         * display thread runs at BASEPRI_KERNEL below this worker's
+         * MAXPRI_KERNEL and still honours gDisplaySafeStart. */
+        (void)cdc_queue_display_thread("platform-ready");
         unsigned previous = 0;
         int bus_seen = 0, setup_seen = 0, yield_marked = 0;
-        unsigned rounds = 0, beats = 0;
+        unsigned rounds = 0, beats = 0, recovery_attempts = 0;
         // Mask only link state (21:18) and speed (2:0), NOT SOFFN (16:3),
         // which ticks every 125 us and previously flooded the 64 KiB log ring.
         uint32_t last_dsts_link = cdc_read(gCdc.dwc, 0xc70c) & ((0xfu << 18) | 7u);
         uint64_t last_events = 0;
         while (gCdc.controller.running && !gCdc.controller.failed) {
-            if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
+            if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) {
+                const int for_sleep = !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE);
                 struct tb710fu_dwc3_ops saved_ops = gCdc.controller.ops;
-                IOLog("TB710FU CDC: yielding dctl=%08x dsts=%08x count=%08x last=%08x\n",
+                IOLog("TB710FU CDC: %s dctl=%08x dsts=%08x count=%08x last=%08x\n",
+                      for_sleep ? "sleep-pause" : "yielding",
                       cdc_read(gCdc.dwc, 0xc704), cdc_read(gCdc.dwc, 0xc70c),
                       cdc_read(gCdc.dwc, 0xc40c), gCdc.controller.last_event);
                 if (!tb710fu_dwc3_yield(&gCdc.controller)) break;
-                __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
-                thread_wakeup((event_t)&gCdcHostPaused);
-                while (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
+                if (!for_sleep) {
+                    __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
+                    thread_wakeup((event_t)&gCdcHostPaused);
+                } else {
+                    __atomic_store_n(&gCdcSleepPaused, 1u, __ATOMIC_RELEASE);
+                    thread_wakeup((event_t)&gCdcSleepPaused);
+                }
+                while (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
+                       __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) {
+                    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) &&
+                        !__atomic_load_n(&gCdcHostPaused, __ATOMIC_ACQUIRE)) {
+                        __atomic_store_n(&gCdcHostPaused, 1u, __ATOMIC_RELEASE);
+                        thread_wakeup((event_t)&gCdcHostPaused);
+                    }
                     uint64_t dl;
                     clock_interval_to_deadline(50u, NSEC_PER_MSEC, &dl);
                     (void)assert_wait_deadline((event_t)&gCdcHostYield, THREAD_UNINT, dl);
                     thread_block(THREAD_CONTINUE_NULL);
                 }
                 __atomic_store_n(&gCdcHostPaused, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gCdcSleepPaused, 0u, __ATOMIC_RELEASE);
                 cdc_write(gCdc.qscratch, 0x10,
                           cdc_read(gCdc.qscratch, 0x10) | (1u << 20) | (1u << 28));
                 if (!tb710fu_dwc3_start(&gCdc.controller, &saved_ops, (uint8_t *)gCdc.dma,
-                                        gReport.dma_physical, 0x1209, 0x0001, "TB710FUCDC001"))
-                    break;
+                                        gReport.dma_physical, 0x1209, 0x0001, "TB710FUCDC001")) {
+                    uint64_t dl;
+                    clock_interval_to_deadline(100u, NSEC_PER_MSEC, &dl);
+                    (void)assert_wait_deadline((event_t)&gSleepChannel, THREAD_UNINT, dl);
+                    thread_block(THREAD_CONTINUE_NULL);
+                    gCdc.controller.failed = 0;
+                    gCdc.controller.running = 0;
+                    gCdc.controller.yielded = 1;
+                    if (!tb710fu_dwc3_start(&gCdc.controller, &saved_ops, (uint8_t *)gCdc.dma,
+                                            gReport.dma_physical, 0x1209, 0x0001, "TB710FUCDC001"))
+                        break;
+                }
                 previous = rounds = beats = 0;
                 bus_seen = setup_seen = 0;
                 last_events = 0;
-                IOLog("TB710FU CDC: reclaimed reset=%u dsts=%08x\n",
+                recovery_attempts = 0;
+                IOLog("TB710FU CDC: reclaimed (%s) reset=%u dsts=%08x\n",
+                      for_sleep ? "wake" : "host",
                       (unsigned)gCdc.controller.reset_stage, cdc_read(gCdc.dwc, 0xc70c));
                 continue;
             }
             tb710fu_dwc3_poll(&gCdc.controller);
+            if (gCdc.controller.failed && recovery_attempts < 8u &&
+                !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
+                ++recovery_attempts;
+                struct tb710fu_dwc3_ops saved_ops = gCdc.controller.ops;
+                IOLog("TB710FU CDC: recovering from failure '%s' (attempt %u/8, last=%08x)\n",
+                      gCdc.controller.failure ? gCdc.controller.failure : "unknown",
+                      recovery_attempts, gCdc.controller.last_event);
+                uint64_t dl;
+                clock_interval_to_deadline(100u, NSEC_PER_MSEC, &dl);
+                (void)assert_wait_deadline((event_t)&gSleepChannel, THREAD_UNINT, dl);
+                thread_block(THREAD_CONTINUE_NULL);
+                gCdc.controller.failed = 0;
+                gCdc.controller.running = 0;
+                gCdc.controller.yielded = 1;
+                cdc_write(gCdc.qscratch, 0x10,
+                          cdc_read(gCdc.qscratch, 0x10) | (1u << 20) | (1u << 28));
+                if (tb710fu_dwc3_start(&gCdc.controller, &saved_ops, (uint8_t *)gCdc.dma,
+                                       gReport.dma_physical, 0x1209, 0x0001, "TB710FUCDC001")) {
+                    previous = rounds = beats = 0;
+                    bus_seen = setup_seen = 0;
+                    last_events = 0;
+                    IOLog("TB710FU CDC: recovered reset=%u dsts=%08x\n",
+                          (unsigned)gCdc.controller.reset_stage, cdc_read(gCdc.dwc, 0xc70c));
+                    continue;
+                }
+                break;
+            }
+            if (gCdc.controller.configured) recovery_attempts = 0;
             if (gPendingCmd) cdc_exec_pending_cmd();
-            /* Queues the display thread only when the host gate above allows it. */
-            cdc_display_gate();
             ++rounds;
             if (!gCdc.controller.configured && beats < 6u) {
                 const uint32_t dsts_now = cdc_read(gCdc.dwc, 0xc70c);
@@ -2047,8 +2074,18 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 continue;
             }
             if (!yield_marked) cdc_lane_op(NULL, "cdcblk");
+            static uint64_t idle_ev = 0;
+            static unsigned idle_ticks = 0;
+            if (gCdc.controller.configured && !gPendingCmd &&
+                gCdc.controller.events == idle_ev) {
+                if (idle_ticks < 25u) ++idle_ticks;
+            } else {
+                idle_ev = gCdc.controller.events;
+                idle_ticks = 0u;
+            }
+            const uint32_t poll_ms = (yield_marked && idle_ticks >= 25u) ? 20u : 2u;
             uint64_t deadline;
-            clock_interval_to_deadline(2u, NSEC_PER_MSEC, &deadline);
+            clock_interval_to_deadline(poll_ms, NSEC_PER_MSEC, &deadline);
             (void)assert_wait_deadline((event_t)&gSleepChannel, THREAD_UNINT, deadline);
             thread_block(THREAD_CONTINUE_NULL);
             if (!yield_marked) {
@@ -2089,6 +2126,10 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
 // BSD queues optional USB capture and proceeds immediately to root discovery.
 void tb710fu_cdc_start(void)
 {
+    /* Lift SM8650 CPU EPSS domains out of the 480/499 MHz boot floor before UFS/APFS mount. */
+    if (tb710fu_cpufreq_start) {
+        tb710fu_cpufreq_start();
+    }
     int enabled = 0;
     if (!PE_parse_boot_argn("tb710fu-cdc", &enabled, sizeof(enabled)) || !enabled) return;
     if (enabled != 1) {
@@ -2108,6 +2149,11 @@ void tb710fu_cdc_start(void)
      * tb710fu-gop-settle=<ms> still overrides it either way. */
     uint32_t settle_ms = 60000u;
     PE_parse_boot_argn("tb710fu-gop-settle", &settle_ms, sizeof(settle_ms));
+    /* Event-driven wakeup via tb710fu_cdc_notify_root_ready() triggers display
+     * immediately after root/Data mount and boot-policy; keep at least a 10 s
+     * safety ceiling so a short boot-arg like tb710fu-gop-settle=2000 never
+     * fires A750/GopDisplay before rootvnode is ready. */
+    if (settle_ms < 10000u) settle_ms = 10000u;
     clock_interval_to_deadline(settle_ms, NSEC_PER_MSEC, &gDisplaySafeStart);
     thread_t worker = THREAD_NULL;
     // Match the bootstrap thread's priority so USB can receive an early
@@ -2203,6 +2249,29 @@ int tb710fu_cdc_usb3_supply(int enable)
 void tb710fu_cdc_reclaim_from_host(void)
 {
     __atomic_store_n(&gCdcHostYield, 0u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gCdcHostYield);
+}
+
+void tb710fu_cdc_sleep_suspend(void)
+{
+    if (!gCdc.controller.dma || __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&gCdcSleepPause, 1u, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gSleepChannel);
+    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) return;
+    for (unsigned i = 0; i < 20u; ++i) {
+        if (__atomic_load_n(&gCdcSleepPaused, __ATOMIC_ACQUIRE) ||
+            __atomic_load_n(&gCdcWorkerStopped, __ATOMIC_ACQUIRE))
+            return;
+        uint64_t dl;
+        clock_interval_to_deadline(10u, NSEC_PER_MSEC, &dl);
+        (void)assert_wait_deadline((event_t)&gCdcSleepPaused, THREAD_UNINT, dl);
+        thread_block(THREAD_CONTINUE_NULL);
+    }
+}
+
+void tb710fu_cdc_sleep_resume(void)
+{
+    if (!__atomic_exchange_n(&gCdcSleepPause, 0u, __ATOMIC_ACQ_REL)) return;
     thread_wakeup((event_t)&gCdcHostYield);
 }
 

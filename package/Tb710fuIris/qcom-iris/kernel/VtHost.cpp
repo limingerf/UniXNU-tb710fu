@@ -46,9 +46,16 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSString.h>
 #include <kern/thread.h>
+extern "C" kern_return_t iris_start_copy_thread(thread_continue_t, void *, thread_t *);
 #include <stdarg.h>
 #include "VtWire.h"
 #include "IrisMedia.h"
+#include "IrisAccessUnit.h"
+#include "IrisPicture.h"
+#include "AvdQueue.h"
+#include "AvdDispatch.h"
+#include <libkern/copyio.h>
+#include "AvdFrames.h"
 #include "VtEncoderOptions.h"
 #include <pexpert/pexpert.h>
 
@@ -57,6 +64,7 @@ using namespace vtwire;
 extern "C" {
 
 int proc_selfpid(void);
+void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);
 ipc_space_t get_task_ipcspace(task_t task);
 kern_return_t mach_port_deallocate(ipc_space_t space, mach_port_name_t name);
 
@@ -262,6 +270,8 @@ IOUserClient *processSurfaceClient(int pid) {
     return found;
 }
 
+#include "IrisSurfacePort.inc"
+
 bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserClient *holder = nullptr) {
     uint8_t *result = static_cast<uint8_t *>(IOMallocZero(LockResultBytes));
     if (!result) return false;
@@ -269,15 +279,9 @@ bool lookupSurface(IOUserClient *client, uint32_t id, SurfaceView &view, IOUserC
     if (holder) {
         // A surface this process was given: a send right to it made by the client that holds it, in the process (whose thread
         // this is), and looked up through that, as IOSurfaceLookupFromMachPort does; the right is the process's to drop.
-        const uint64_t create[2] = {id, 0};
-        uint64_t port = 0;
-        status = surfaceMethod(holder, SurfaceCreatePort, create, 2, &port, 1, nullptr, 0);
-        if (status == kIOReturnSuccess) {
-            status = surfaceMethod(client, SurfaceLookupFromPort, &port, 1, nullptr, 0, result, LockResultBytes);
-            mach_port_deallocate(get_task_ipcspace(current_task()), mach_port_name_t(port));
-        } else {
-            failed(42, status);
-        }
+        bool exported;
+        status = importSurface(client, holder, id, result, exported);
+        if (!exported) failed(42, status);
     } else {
         const uint64_t input = id;
         status = surfaceMethod(client, SurfaceLookup, &input, 1, nullptr, 0, result, LockResultBytes);
@@ -387,6 +391,7 @@ struct Session {
     uint32_t pendingAtDeadline = 0;   // pendingFrames when finishDeadline was last set: fewer since, the deadline moves on
     Event events[64];
     unsigned eventHead = 0, eventTail = 0;
+    bool eventOverflow = false;
     bool stopping = false, workerRunning = false;
     // The device session let go while VideoToolbox's lives on (workerMain): the dsta that started it, to start it again with.
     bool idleClosed = false, finished = false;
@@ -480,10 +485,21 @@ struct Client {
 IOLock *gTableLock;
 Session *gTable[32];
 
-void registerSession(Session *s) {
+bool ensureSessionTable() {
+    if (!gTableLock) {
+        IOLock *lock = IOLockAlloc();
+        if (!lock) return false;
+        if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
+    }
+    return true;
+}
+
+bool registerSession(Session *s) {
+    bool added = false;
     IOLockLock(gTableLock);
-    for (Session *&slot : gTable) if (!slot) { slot = s; break; }
+    for (Session *&slot : gTable) if (!slot) { slot = s; added = true; break; }
     IOLockUnlock(gTableLock);
+    return added;
 }
 void unregisterSession(Session *s) {
     IOLockLock(gTableLock);
@@ -512,6 +528,7 @@ void mediaSink(void *context, const uint8_t *event, uint32_t size) {
         if (!s || !s->open || s->device != device || s->v4l2 != session) continue;
         IOLockLock(s->lock);
         if (s->eventHead - s->eventTail < 64) s->events[s->eventHead++ % 64] = e;
+        else s->eventOverflow = true;
         IOLockUnlock(s->lock);
         IOLockWakeup(s->lock, &s->events, false);
     }
@@ -850,7 +867,7 @@ bool setUpDirect(Session *s) {
 }
 
 // --- The worker: the device's events ---------------------------------------------------------------------------------------
-bool setUpCapture(Session *s) {
+bool setUpCapture(Session *s, bool allowDirect = true) {
     V4l2Format f = {};
     f.type = TypeCaptureMplane;
     int r = ioctl(s, IocGFmt, &f, sizeof f, sizeof f);
@@ -867,7 +884,7 @@ bool setUpCapture(Session *s) {
     if (r || !request[0]) { failed(51, r); return false; }
     // Only CaptureInFlight of them used: the rest never queued, never given memory.
     s->captureCount = request[0] < CaptureInFlight ? request[0] : CaptureInFlight;
-    const bool direct = setUpDirect(s);
+    const bool direct = allowDirect && setUpDirect(s);
     for (unsigned i = 0; i < s->captureCount; ++i) {
         if (!direct && !mapBuffer(s, TypeCaptureMplane, i, s->capture[i])) return false;
         V4l2Buffer b = {};
@@ -888,19 +905,15 @@ bool setUpCapture(Session *s) {
 bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     const bool wide = to.format == cc("x420") || to.format == cc("xf20");
     const uint32_t width = s->width, height = s->height;
-    const uint32_t uvSamples = (width + 1u) & ~1u;
-    const uint32_t chromaRows = (height + 1u) / 2u;
-    auto fits = [&](unsigned p, uint32_t samples, uint32_t rows) {
-        const auto &plane = to.plane[p];
-        return plane.offset <= to.size && plane.height >= rows &&
-               plane.bytesPerRow >= uint64_t(samples) * (wide ? 2u : 1u) &&
-               rows <= (to.size - plane.offset) / plane.bytesPerRow;
-    };
-    if (!width || !height || !from.bytes || to.planes != 2 ||
+    const uint64_t stride = s->captureStride, rows = s->captureHeight;
+    const iris::Picture src{from.length, {0, stride, rows},
+                            {stride * rows, stride, (rows + 1) / 2}, s->captureP010};
+    const iris::Picture dst{to.size,
+                            {to.plane[0].offset, to.plane[0].bytesPerRow, to.plane[0].height},
+                            {to.plane[1].offset, to.plane[1].bytesPerRow, to.plane[1].height}, wide};
+    if (!from.bytes || to.planes != 2 ||
         (!wide && to.format != cc("420v") && to.format != cc("420f")) ||
-        s->captureHeight < height || s->captureStride < uvSamples * (s->captureP010 ? 2u : 1u) ||
-        (uint64_t(s->captureHeight) + chromaRows) * s->captureStride > from.length ||
-        !fits(0, width, height) || !fits(1, uvSamples, chromaRows)) {
+        !src.fits(width, height) || !dst.fits(width, height)) {
         failed(62, int32_t(to.format));
         return false;
     }
@@ -911,43 +924,14 @@ bool copyFrame(Session *s, const Mapped &from, const SurfaceView &to) {
     IOMemoryMap *map = memory->createMappingInTask(kernel_task, 0, kIOMapAnywhere);
     uint8_t *surface = map ? reinterpret_cast<uint8_t *>(map->getVirtualAddress()) : nullptr;
     if (!surface) failed(61, 0);
-    if (surface) {
-        const uint8_t *luma = from.bytes, *chroma = from.bytes + uint64_t(s->captureStride) * s->captureHeight;
-        // A 10-bit stream's player asks for x420/xf20 pixel buffers (16 bits a sample, the value in the top 10): the 8 bits the
-        // device gives widened, not copied as they are -- 8-bit samples in the low byte of each word read as black.
-        // P010 from the device is x420's layout already, row for row; into a 420v buffer its top bytes.
-        const bool p010 = s->captureP010;
-        auto row = [&](uint8_t *out, const uint8_t *in, uint32_t samples, uint64_t room) {
-            if (p010 && wide) { memcpy(out, in, uint64_t(samples) * 2 < room ? samples * 2 : uint32_t(room)); return; }
-            if (p010) {
-                const uint16_t *words = reinterpret_cast<const uint16_t *>(in);
-                const uint32_t n = samples < room ? samples : uint32_t(room);
-                for (uint32_t x = 0; x < n; ++x) out[x] = uint8_t(words[x] >> 8);
-                return;
-            }
-            if (!wide) { memcpy(out, in, samples < room ? samples : uint32_t(room)); return; }
-            uint16_t *words = reinterpret_cast<uint16_t *>(out);
-            const uint32_t n = samples < room / 2 ? samples : uint32_t(room / 2);
-            for (uint32_t x = 0; x < n; ++x) words[x] = uint16_t(in[x] << 8);
-        };
-        if (p010 && wide && to.plane[0].bytesPerRow == s->captureStride && to.plane[1].bytesPerRow == s->captureStride) {
-            // The same rows the same distance apart: each plane one copy.
-            memcpy(surface + to.plane[0].offset, luma, uint64_t(s->captureStride) * height);
-            memcpy(surface + to.plane[1].offset, chroma, uint64_t(s->captureStride) * chromaRows);
-        } else {
-            for (uint32_t y = 0; y < height; ++y)
-                row(surface + to.plane[0].offset + y * to.plane[0].bytesPerRow, luma + uint64_t(y) * s->captureStride, width,
-                    to.plane[0].bytesPerRow);
-            for (uint32_t y = 0; y < chromaRows; ++y)
-                row(surface + to.plane[1].offset + y * to.plane[1].bytesPerRow, chroma + uint64_t(y) * s->captureStride, uvSamples,
-                    to.plane[1].bytesPerRow);
-        }
+    const bool copied = iris::copyPicture(width, height, src, from.bytes, dst, surface);
+    if (copied) {
         memory->performOperation(kIOMemoryIncoherentIOFlush, 0, to.size);
     }
     OSSafeReleaseNULL(map);
     memory->complete();
     memory->release();
-    return surface != nullptr;
+    return copied;
 }
 
 void handOverDropped(Session *s, int64_t frame, bool wait = true);
@@ -1331,7 +1315,11 @@ int decoderCommand(Session *s, uint32_t command) {
 void answerFinish(Session *s) {
     if (!s->finishWanted) return;
     // Every given frame fed and some still inside the codec: drain it (once per dfin).
-    if (s->pendingFrames && !s->draining && s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
+    // Finish may arrive before the first source-change event. Both V4L2
+    // queues must be streaming for STOP. The worker retries after capture
+    // setup, and the existing deadline still bounds a missing event.
+    if (s->pendingFrames && !s->draining && s->outputStreaming && s->captureStreaming &&
+        s->inputHead == s->inputTail && mach_absolute_time() < s->finishDeadline) {
         s->draining = true;
         IOLockUnlock(s->lock);
         const int r = decoderCommand(s, DecCmdStop);
@@ -2085,7 +2073,7 @@ int prepareEncoder(Session *s) {
     int r = iris_media_open(s->device, &s->v4l2);
     if (r) { failed(90, r); return -12911; }
     s->open = true;
-    registerSession(s);
+    if (!registerSession(s)) { closeDevice(s); return -12904; }
     s->fast = true;
     uint32_t subscription[8] = {EventEos, 0, 0, 0, 0, 0, 0, 0};
     ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
@@ -2553,6 +2541,41 @@ bool makeRoom(Session *self, bool force = false) {
 
 // `fresh`: a dsta's (a device refusal then makes room by force, once); not a session started again after it was let go, which
 // would take the device from another as often as both get a sync sample.
+// Both transports use the same decoder configuration and prepared OUTPUT buffers.
+// The caller closes the device on any partial setup failure.
+int prepareDecoderOutput(Session *s, uint32_t format) {
+    uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
+    int r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
+    if (r) failed(2, r);
+    subscription[0] = EventEos;
+    ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
+    V4l2Format f = {};
+    f.type = TypeOutputMplane;
+    f.width = s->width;
+    f.height = s->height;
+    f.pixelformat = format;   // V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC' (little endian)
+    f.num_planes = 1;
+    f.planes[0].sizeimage = OutputBytes;
+    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
+    if (r) { failed(3, r); return -12911; }
+    // Decode order (display delay 0): every frame out as soon as decoded, as Apple's host gives them (a device without it says
+    // EINVAL: display order, every dfrm answered at once as before).
+    // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
+    int order = 1;
+    PE_parse_boot_argn("vt-order", &order, sizeof order);
+    uint32_t control[2] = {CidDecDisplayDelayEnable, 1};
+    s->decodeOrder = order && !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
+    control[0] = CidDecDisplayDelay;
+    control[1] = 0;
+    if (s->decodeOrder) s->decodeOrder = !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
+    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
+    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
+    if (r || request[0] < OutputBuffers) { failed(4, r ? r : int32_t(request[0])); return -12904; }
+    for (unsigned i = 0; i < OutputBuffers; ++i)
+        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return -12904;
+    return 0;
+}
+
 int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     Param fds;
     ImageDescription d;
@@ -2578,38 +2601,11 @@ int startSession(Session *s, const uint8_t *m, uint32_t n, bool fresh) {
     // A session that does not start lets its device session go at once (VideoToolbox decodes in software then; held, it was a
     // device session no one would close until the dinv).
     auto refuse = [s](int error) { closeDevice(s); return error; };
-    registerSession(s);
+    if (!registerSession(s)) return refuse(-12904);
     s->fast = true;
     if (!decodableSize(s, d.codec == cc("avc1") ? cc("462H") : cc("CVEH"))) { teardown(s); return -12910; }
-    uint32_t subscription[8] = {EventSourceChange, 0, 0, 0, 0, 0, 0, 0};
-    r = ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
-    if (r) failed(2, r);
-    subscription[0] = EventEos;
-    ioctl(s, IocSubscribeEvent, subscription, sizeof subscription, 0);
-    V4l2Format f = {};
-    f.type = TypeOutputMplane;
-    f.width = d.width;
-    f.height = d.height;
-    f.pixelformat = d.codec == cc("avc1") ? cc("462H") : cc("CVEH");   // V4L2_PIX_FMT_H264 'H264', _HEVC 'HEVC' (little endian)
-    f.num_planes = 1;
-    f.planes[0].sizeimage = OutputBytes;
-    r = ioctl(s, IocSFmt, &f, sizeof f, sizeof f);
-    if (r) { failed(3, r); return refuse(-12911); }
-    // Decode order (display delay 0): every frame out as soon as decoded, as Apple's host gives them (a device without it says
-    // EINVAL: display order, every dfrm answered at once as before).
-    // vt-order=0 keeps the device's display order (pictures held back until later ones arrive, the tail out at a drain).
-    int order = 1;
-    PE_parse_boot_argn("vt-order", &order, sizeof order);
-    uint32_t control[2] = {CidDecDisplayDelayEnable, 1};
-    s->decodeOrder = order && !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
-    control[0] = CidDecDisplayDelay;
-    control[1] = 0;
-    if (s->decodeOrder) s->decodeOrder = !ioctl(s, IocSCtrl, control, sizeof control, sizeof control);
-    uint32_t request[5] = {OutputBuffers, TypeOutputMplane, MemoryUserPtr, 0, 0};
-    r = ioctl(s, IocReqbufs, request, sizeof request, sizeof request);
-    if (r || request[0] < OutputBuffers) { failed(4, r ? r : int32_t(request[0])); return refuse(-12904); }
-    for (unsigned i = 0; i < OutputBuffers; ++i)
-        if (!mapBuffer(s, TypeOutputMplane, i, s->output[i])) return refuse(-12904);
+    r = prepareDecoderOutput(s, d.codec == cc("avc1") ? cc("462H") : cc("CVEH"));
+    if (r) return refuse(r);
     uint32_t type = TypeOutputMplane;
     r = ioctl(s, IocStreamon, &type, 4, 0);
     if (r) {
@@ -2642,25 +2638,6 @@ int64_t presentationUs(const Atom &sbuf) {
     memcpy(&flags, stia.body + 36, 4);
     if (!(flags & 1) || timescale <= 0 || value < 0) return -1;   // kCMTimeFlags_Valid
     return value / timescale * 1000000 + value % timescale * 1000000 / timescale;
-}
-
-// Whether a sample is a sync sample: its first VCL NAL unit an HEVC IRAP picture (types 16-23) or an H.264 IDR one (5).
-bool syncSample(const Session *s, const uint8_t *p, const uint8_t *end) {
-    while (uint32_t(end - p) > s->nalLength) {
-        uint32_t length = 0;
-        for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-        p += s->nalLength;
-        if (!length || length > uint32_t(end - p)) return false;
-        if (hevcSession(s)) {
-            const unsigned type = (p[0] >> 1) & 0x3f;
-            if (type < 32) return type >= 16 && type <= 23;
-        } else {
-            const unsigned type = p[0] & 0x1f;
-            if (type >= 1 && type <= 5) return type == 5;
-        }
-        p += length;
-    }
-    return false;
 }
 
 // dfrm: the frame's NAL units as Annex B, kept for the worker (selector 3 never waits for an OUTPUT buffer).
@@ -2704,7 +2681,9 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
     Atom sbuf, sdat;
     if (!param(m, n, cc(",sbf"), sbf) || !find(sbf.value, sbf.size, cc("sbuf"), sbuf) || !find(sbuf.body, sbuf.size, cc("sdat"), sdat))
         return -12902;
-    const bool sync = syncSample(s, sdat.body, sdat.body + sdat.size);
+    iris::AccessUnit plan(hevcSession(s));
+    if (!plan.appendSample(sdat.body, sdat.size, s->nalLength)) return -12909;
+    const bool sync = plan.isSync();
     // Its device session let go, or behind: nothing till a sync sample, which (re)starts the device session as the dsta did.
     // A session let go with every frame since its last sync sample kept starts again at any frame, from those.
     if (s->resync) {
@@ -2737,32 +2716,23 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
         s->resync = false;
     }
     if (!s->outputStreaming) return -12902;
-    const uint32_t capacity = sdat.size + (s->nalLength < 4 ? sdat.size : 0) + (s->parametersSent ? 0 : s->parameterSetsSize) + 64;
+    // Resume can enqueue replay frames with parameter sets. Decide the prefix
+    // only after replay, and consume it only when we actually queue a picture.
+    const uint32_t prefix = s->parametersSent ? 0 : s->parameterSetsSize;
+    if (plan.size() > UINT32_MAX - prefix) return -12909;
+    const uint32_t capacity = prefix + plan.size();
     uint8_t *bytes = static_cast<uint8_t *>(IOMalloc(capacity));
     if (!bytes) return -12904;
-    uint32_t at = 0;
-    const uint8_t start[4] = {0, 0, 0, 1};
-    if (!s->parametersSent) {
-        memcpy(bytes, s->parameterSets, s->parameterSetsSize);
-        at = s->parameterSetsSize;
-        s->parametersSent = true;
+    if (prefix) memcpy(bytes, s->parameterSets, prefix);
+    iris::AccessUnit picture(hevcSession(s), bytes + prefix, plan.size());
+    if (!picture.appendSample(sdat.body, sdat.size, s->nalLength) ||
+        picture.size() != plan.size() || picture.isSync() != sync ||
+        picture.temporalId() != plan.temporalId()) {
+        IOFree(bytes, capacity);
+        return -12909;
     }
-    const uint32_t prefix = at;
-    const uint8_t *p = sdat.body, *end = sdat.body + sdat.size;
-    // The temporal layer of the frame's first VCL NAL unit (HEVC types 0-31; nuh_temporal_id_plus1 the low 3 bits of byte 2).
-    uint8_t tid = 0;
-    bool vcl = !hevcSession(s);
-    while (uint32_t(end - p) > s->nalLength) {
-        uint32_t length = 0;
-        for (uint32_t i = 0; i < s->nalLength; ++i) length = length << 8 | p[i];
-        p += s->nalLength;
-        if (length > uint32_t(end - p) || at + 4 + length > capacity) { failed(7, int32_t(length)); break; }
-        if (!vcl && length >= 2 && ((p[0] >> 1) & 0x3f) < 32) { vcl = true; tid = (p[1] & 7) ? uint8_t((p[1] & 7) - 1) : 0; }
-        memcpy(bytes + at, start, 4);
-        memcpy(bytes + at + 4, p, length);
-        at += 4 + length;
-        p += length;
-    }
+    const uint32_t at = capacity;
+    const uint8_t tid = picture.temporalId();
     IOLockLock(s->lock);
     const int64_t ptsUs = presentationUs(sbuf);
     if (ptsUs >= 0 && s->lastInputUs != INT64_MIN) {
@@ -2812,6 +2782,7 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
             clearReplay(s);
         }
     }
+    s->parametersSent = true;
     s->inputs[s->inputHead++ % MaxInputs] = {frame, bytes, at, capacity, ptsUs, tid};
     ++s->pendingFrames;
     ++s->statIn;
@@ -2824,16 +2795,44 @@ int queueFrame(Session *s, const uint8_t *m, uint32_t n) {
 
 }  // namespace
 
+#include "AvdQueue.inc"
+#include "AvdSurface.inc"
+#include "AvdDispatch.inc"
+
 extern "C" {
 
 // Whether the board has a media decoder or encoder: the transport publishes Apple's driver only then.
 bool vt_host_available(void) { return decoderDevice() != ~0u || encoderDevice() != ~0u; }
 
+bool iris_avd_available(void) {
+    int order = 1;
+    PE_parse_boot_argn("vt-order", &order, sizeof order);
+    const unsigned device = decoderDevice();
+    return device != ~0u && iris_media_is_up(device) && order && hevcOffered() && ensureSessionTable();
+}
+
+int iris_avd_report(char *out, size_t cap) {
+    const auto &a = avd26::activity;
+    auto read = [](const uint32_t &value) { return __atomic_load_n(&value, __ATOMIC_RELAXED); };
+    const int n = snprintf(out, cap, "TB710FU iris33-avd: opens=%u creates=%u maps=%u in=%u delivered=%u err=%u selector=%u status=%#x"
+                    " surfaces=%u coded=%u map_fault=%u submit_fault=%u unsupported=%u invalid=%u rejected_profile=%u\n",
+                    read(a.clients), read(a.creates), read(a.maps), read(a.accepted), read(a.delivered),
+                    read(a.failures), read(a.selector), read(a.error), read(a.surfaces), read(a.coded),
+                    read(a.mapFault), read(a.submitFault), read(a.unsupported), read(a.invalid), read(a.rejectedProfile));
+    // CDC has a smaller buffer than sysctl. Never truncate the original line
+    // to make room for the optional counters or publish a partial second line.
+    if (n <= 0 || size_t(n) >= cap) return n;
+    const int extra = snprintf(out + n, cap - size_t(n),
+        "TB710FU iris33-reject: tiles=%u target=%u output=%u reserve=%u gap=%u timeout=%u\n",
+        read(a.tileRejected), read(a.busyTarget), read(a.busyOutput),
+        read(a.busyReserve), read(a.sequenceGap), read(a.queueTimeout));
+    if (extra > 0 && size_t(extra) < cap - size_t(n)) return n + extra;
+    out[n] = 0;
+    return n;
+}
+
 void *vt_host_client_open(void *transport, bool (*send)(void *, const uint8_t *, uint32_t), task_t task, int pid) {
-    if (!gTableLock) {
-        IOLock *lock = IOLockAlloc();
-        if (!OSCompareAndSwapPtr(nullptr, lock, &gTableLock)) IOLockFree(lock);
-    }
+    if (!ensureSessionTable()) return nullptr;
     if (!gSgLock) {
         IOLock *lock = IOLockAlloc();
         if (!OSCompareAndSwapPtr(nullptr, lock, &gSgLock)) IOLockFree(lock);

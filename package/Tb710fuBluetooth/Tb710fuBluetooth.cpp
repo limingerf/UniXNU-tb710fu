@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+﻿// SPDX-License-Identifier: BSD-2-Clause-Patent
 // Lenovo TB710FU (SM8650Q-AB) Bluetooth: Qualcomm WCN7850 "Hamilton" on QUP wrapper 2 serial engine 6
 // (uart14, 0x00898000), over GENI HSUART with hardware RTS/CTS, plus the QCA patch/NVM loader.
 //
@@ -47,6 +47,8 @@
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <sys/errno.h>
+
+extern "C" bool tb710fu_backlight_is_off(void);
 
 #include "Tb710fuBluetoothBoard.h"
 #include "Tb710fuBluetoothClock.h"
@@ -908,6 +910,8 @@ IOReturn Tb710fuBluetooth::newUserClient(task_t owningTask, void *securityID, UI
 bool Tb710fuBluetoothClient::initWithTask(task_t owningTask, void *securityID, UInt32 type)
 {
     if (type != 0u) return false;
+    if (clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return false;
     return IOUserClient::initWithTask(owningTask, securityID, type);
 }
 
@@ -918,6 +922,7 @@ bool Tb710fuBluetoothClient::start(IOService *provider)
         btprintf("user client refused: the transport is not live (raise bt=)\n");
         return false;
     }
+    setProperty("IOUserClientDefaultLocking", true);
     return true;
 }
 
@@ -985,6 +990,7 @@ IOReturn Tb710fuBluetoothClient::readHci(OSObject *, void *, IOExternalMethodArg
     if (!arguments->structureOutput || !arguments->scalarOutput) return kIOReturnBadArgument;
     uint32_t want = arguments->scalarInputCount ? (uint32_t)arguments->scalarInput[0] : 0u;
     if (want > kHciEventCap) want = kHciEventCap;
+    if (want > arguments->structureOutputSize) want = (uint32_t)arguments->structureOutputSize;
     IOLockLock(gLock);
     const uint32_t got = gReady ? ringPop(static_cast<uint8_t *>(arguments->structureOutput), want) : 0u;
     IOLockUnlock(gLock);
@@ -1114,11 +1120,29 @@ void btWorker(void *, wait_result_t)
         }
     }
 
+    static uint64_t gBtIdleEvent = 0;
+    auto btIdleWait = [](uint64_t ticket, uint32_t ms) {
+        if (!ms) return;
+        const wait_result_t asserted =
+            assert_wait_timeout((event_t)&gBtIdleEvent, THREAD_UNINT, ms, kMillisecondScale);
+        if (asserted != THREAD_WAITING) return;
+        if (__atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE) != ticket) {
+            clear_wait(current_thread(), THREAD_AWAKENED);
+            return;
+        }
+        thread_block(THREAD_CONTINUE_NULL);
+    };
+
     static const struct qbt_transport_ops kTtyOps = {
         nullptr,
-        [](void *) {},
+        [](void *) {
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
+        },
         [](void *, bool on) -> int {
             qbt_transport_power_result(on, 0, gBuildLabel, gGeni.baud);
+            __atomic_fetch_add(&gBtIdleEvent, 1ull, __ATOMIC_RELEASE);
+            thread_wakeup((event_t)&gBtIdleEvent);
             return 0;
         }
     };
@@ -1235,55 +1259,13 @@ void btWorker(void *, wait_result_t)
         return false;
     };
 
-    /* ---- graded idle sleep ---------------------------------------------------------------------
-     * The bridge thread has no wake channel: kTtyOps.wake is a no-op (L1070) and GENI raises no
-     * interrupt (SE_IRQ_EN is cleared in Tb710fuBluetoothGeni.c:143), so every RX/TX byte is found by
-     * polling. The cost of that polling is this loop's sleep, and the old shape
-     * (IOSleep(idleTicks < 40u ? 1u : 4u)) kept a permanent ~250 wakeups/s even when nothing had
-     * happened for hours.
-     *
-     * Why the tiers are safe. At the negotiated 3.2 Mbaud (TB_BT_MAX_SPEED,
-     * Tb710fuBluetoothBoard.h:126) 8N1 delivers ~320 bytes/ms, while the GENI RX FIFO holds only
-     * rx_depth_words - 2 words (typically 14 words / ~56 bytes, Tb710fuBluetoothGeni.c:188) -- about
-     * 0.18 ms of wire time. The FIFO is therefore far too small to absorb a poll interval at ANY
-     * tier, including the original 1..4 ms one: the RX path has always depended on the SE deasserting
-     * RFR (S_PARAM_RFR_OPEN + TB_GENI_RX_RFR_WATERMARK, Tb710fuBluetoothGeni.c:188-190, :210) so the
-     * controller holds the surplus in its own buffer. HCI init (0x0c03/0x1001/0x1002/0x0c1a) and
-     * keyboard pairing are the proof that this mechanism works on this part. Lengthening the sleep
-     * does not add a new dependency on flow control, it only lengthens an existing one.
-     *
-     * What the tiers actually gate is the first look after a quiet period, never sustained
-     * throughput: processUartRx() returns true as soon as it reads a single byte, which sets `busy`
-     * and resets idleTicks, so the very next iteration is back on the 1 ms tier. A running transfer
-     * therefore cannot be throttled by this table -- it only bounds how long the first byte of a new
-     * burst may sit in the controller, i.e. latency, not loss.
-     *
-     * Tiers (idleTicks counts consecutive loop iterations that moved no data):
-     *   1..39   -> 1 ms   (unchanged) fresh traffic
-     *   40..399 -> 4 ms   (unchanged, ~250 wakeups/s) the old steady state. Deliberately left at the
-     *                     old value: this window is reached after only ~40 ms of silence, which is
-     *                     ordinary between keystrokes, so slowing it here would add latency to
-     *                     exactly the interactive case without buying much.
-     *   >= 400  -> 20 ms  (~50 wakeups/s) ~1.5 s of continuous silence: deep idle. This is the tier
-     *                     that fixes the reported problem -- a paired, open, otherwise untouched
-     *                     link used to stay at 250 wakeups/s forever.
-     * The deep tier is capped at 20 ms on purpose: this thread is the only path for BLE HID input,
-     * so the first report after a quiet period waits at most one tier period, and 20 ms keeps that
-     * near one 60 Hz frame. Raise kIdleSlowSleepMs only together with the wake channel below.
-     *
-     * Deliberately not done here: a real wake channel. bt_kick() (Tb710fuBtTty.c:78) is already called
-     * after every tty write and after TX room frees, and it only needs kTtyOps.wake (currently a no-op
-     * lambda at L1070) to become a thread_wakeup on this thread. That would let the deep tier go to
-     * 100 ms or more at zero latency cost. It is not done here because it changes who may touch this
-     * loop's state (a second thread waking a sleeping worker) and cannot be validated without the
-     * hardware; see scratch/reports/bt-idle.md. */
-    static constexpr uint32_t kIdleFastTicks    = 40u;   /* < this many ticks: 1 ms */
-    static constexpr uint32_t kIdleSlowTicks    = 400u;  /* >= this many ticks: 20 ms */
-    static constexpr uint32_t kIdleFastSleepMs  = 1u;
-    static constexpr uint32_t kIdleMidSleepMs   = 4u;    /* unchanged from the old steady state */
-    static constexpr uint32_t kIdleSlowSleepMs  = 20u;
+    // TTY events wake us, but GENI RX has no interrupt. Bound quiet-link
+    // input latency while keeping the closed port on its low-power tier.
     uint32_t idleTicks = 0;
     for (;;) {
+        // Sample before inspecting queues. A kick during the poll must also
+        // invalidate the wait, including a close/reopen or a new TX command.
+        const uint64_t ticket = __atomic_load_n(&gBtIdleEvent, __ATOMIC_ACQUIRE);
         bool busy = false;
         const bool active = qbt_transport_active();
         if (active != wasActive) {
@@ -1292,6 +1274,7 @@ void btWorker(void *, wait_result_t)
              * reconnect that never happened looks exactly like a reconnect that was never attempted. */
             if (!active) gVscShim.printSummary();
             gVscShim.reset();
+            gVscShim.curTimeNs = nowNs();
             txLogCount = 0;
             rxLogCount = 0;
             idleTicks = 0;
@@ -1300,6 +1283,7 @@ void btWorker(void *, wait_result_t)
         }
         if (processUartRx(active)) busy = true;
         if (active) {
+            gVscShim.curTimeNs = nowNs();
             gVscShim.drainRx(deliverShimRx);
             for (unsigned frames = 0; frames < 8u; ++frames) {
                 const int action = gVscShim.pullFrame(qbt_transport_tx_take);
@@ -1311,7 +1295,7 @@ void btWorker(void *, wait_result_t)
                 if (action == 1) {
                     if (!ibsEnsureAwake()) break;
                     const int wrc = tb_bt_geni_write(&gGeni, gVscShim.txBuf, (uint32_t)gVscShim.txHave);
-                    if (gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
+                    if (!gVscShim.txStreamChunk && gVscShim.txBuf[0] == 0x01 && gVscShim.txHave >= 4) {
                         const uint16_t op = uint16_t(gVscShim.txBuf[1]) | (uint16_t(gVscShim.txBuf[2]) << 8);
                         if (Tb710fuBtVscShim::isConnectionCommand(op))
                             btprintf("hci connect opcode=0x%04x uart_result=%d\n", op, wrc);
@@ -1330,12 +1314,13 @@ void btWorker(void *, wait_result_t)
                 break;
             }
             if (processUartRx(true)) busy = true;
+            if (gVscShim.tickPhyTimeouts(nowNs())) busy = true;
             gVscShim.drainRx(deliverShimRx);
         }
         if (busy) {
             idleTicks = 0;
         } else {
-            ++idleTicks;
+            if (idleTicks < 400u) ++idleTicks;
             /* bluetoothd keeps /dev/cu.BLTH open for the whole uptime, so the end-of-session summary
              * never fires on its own. Repeat it on a slow timer instead: the first line after boot is
              * the one that says whether a reconnect was attempted at all. */
@@ -1343,12 +1328,10 @@ void btWorker(void *, wait_result_t)
                 summaryDueNs = nowNs() + 60000000000ull; /* 60 s */
                 gVscShim.printSummary();
             }
-            /* Graded idle sleep; see the tier table above. busy resets idleTicks, so the first idle
-             * iteration after any traffic still sleeps 1 ms and latency is unchanged there. */
-            const uint32_t sleepMs = idleTicks < kIdleFastTicks ? kIdleFastSleepMs
-                                   : idleTicks < kIdleSlowTicks ? kIdleMidSleepMs
-                                                                : kIdleSlowSleepMs;
-            IOSleep(sleepMs);
+            const uint32_t sleepMs = !active ? 100u : idleTicks < 40u ? 1u :
+                                      idleTicks < 400u ? 4u :
+                                      (tb710fu_backlight_is_off() ? 80u : 16u);
+            btIdleWait(ticket, sleepMs);
         }
     }
 }

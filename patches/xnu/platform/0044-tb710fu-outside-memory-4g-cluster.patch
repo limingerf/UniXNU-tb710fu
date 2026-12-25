@@ -1,0 +1,104 @@
+Subject: [PATCH] tb710fu: fix 16K arm_vm_outside_init 4 GiB cluster and VA alignment
+
+Origin-Commit: 728a1c1e5097479a9668bce5b0dcfae37ad6365c
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+
+Fixes two 16 KiB-page defects in UniXNU's window-outside-memory-adoption on
+split-bank SM8650 (Bank 0 at 0x80000000..0xFFFFFFFF, Bank 1 at
+0x880000000..0x9FFFFFFFF):
+1. DarwinBoot's kernel alignment leaves a 64 KiB sliver [0x880000000,
+   0x880010000) below gPhysBase in /chosen/darwinboot-memory-outside.
+   arm_vm_outside_init() took the global min/max (31.93 GiB > 4 GiB) and
+   silently discarded all ~1,287 MiB of Bank 0 RAM. Select the highest-yield
+   twig-aligned <=4 GiB cluster instead.
+2. On 16 KiB pages, ARM_TT_L1_SIZE is 64 GiB while the kernel VA gap below
+   gVirtBase (0xfffffff007004000 - 0xffffffe000000000) is 64 GiB total.
+   ROUND_L1(length) rounded the 1.75 GiB outside aperture up to 64 GiB and
+   underflowed below VM_MIN_KERNEL_AND_KEXT_ADDRESS + 4 GiB, causing an
+   early-boot panic. Align the outside VA aperture to ARM_TT_TWIG_SIZE
+   (32 MiB on 16K) whenever ARM_TT_L1_SIZE > 1 GiB.
+
+diff --git a/osfmk/arm64/arm_vm_init.c b/osfmk/arm64/arm_vm_init.c
+--- a/osfmk/arm64/arm_vm_init.c
++++ b/osfmk/arm64/arm_vm_init.c
+@@ -691,20 +691,59 @@
+ 	for (unsigned int i = 0; i < arm_vm_outside_count; i++) {
+ 		low = MIN(low, arm_vm_outside_table[i].base);
+ 		high = MAX(high, arm_vm_outside_table[i].end);
+ 	}
+ 	if (arm_vm_outside_count == 0) {
+ 		return;
+ 	}
+ 	low &= ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 	high = (high + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 	if (high > gPhysBase) {
+ 		high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
+ 	}
+ 	/* The aperture's addresses for the span come out of the kernel's address space: no more than 4 GiB of it. */
++	if (high > low && high - low > ((pmap_paddr_t)4 << 30)) {
++		const pmap_paddr_t max_span = (pmap_paddr_t)4 << 30;
++		const pmap_paddr_t max_high = gPhysBase & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++		pmap_paddr_t best_low = 0, best_high = 0;
++		uint64_t best_bytes = 0;
++		for (unsigned int a = 0; a < arm_vm_outside_count; a++) {
++			const pmap_paddr_t w_low = arm_vm_outside_table[a].base & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++			const pmap_paddr_t w_lim = (w_low + max_span > max_high) ? max_high : (w_low + max_span);
++			pmap_paddr_t c_high = w_low;
++			uint64_t bytes = 0;
++			for (unsigned int j = 0; j < arm_vm_outside_count; j++) {
++				const pmap_paddr_t jb = arm_vm_outside_table[j].base;
++				const pmap_paddr_t je = arm_vm_outside_table[j].end;
++				const pmap_paddr_t jh = (je + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++				if (jb >= w_low && jh <= w_lim) {
++					bytes += (uint64_t)(je - jb);
++					if (jh > c_high) {
++						c_high = jh;
++					}
++				}
++			}
++			if (bytes > best_bytes) {
++				best_bytes = bytes;
++				best_low = w_low;
++				best_high = c_high;
++			}
++		}
++		unsigned int kept = 0;
++		for (unsigned int j = 0; j < arm_vm_outside_count; j++) {
++			const pmap_paddr_t jb = arm_vm_outside_table[j].base;
++			const pmap_paddr_t jh = (arm_vm_outside_table[j].end + ARM_TT_TWIG_OFFMASK) & ~((pmap_paddr_t)ARM_TT_TWIG_OFFMASK);
++			if (best_bytes > 0 && jb >= best_low && jh <= best_high) {
++				arm_vm_outside_table[kept++] = arm_vm_outside_table[j];
++			}
++		}
++		arm_vm_outside_count = kept;
++		low = best_low;
++		high = best_high;
++	}
+ 	if (high <= low || high - low > ((pmap_paddr_t)4 << 30)) {
+ 		arm_vm_outside_count = 0;
+ 		return;
+ 	}
+ 	arm_vm_outside_base = low;
+ 	arm_vm_outside_end = high;
+ }
+@@ -2316,14 +2355,18 @@
+ 	if (arm_vm_outside_end != 0) {
+ 		/*
+ 		 * The aperture's addresses for the memory outside the span: below the static region, 4 GiB and the
+ 		 * span's own length (to a whole L1 entry) under it, far above the low globals' alias at the bottom.
+ 		 */
+-		const vm_map_address_t under = (gVirtBase & ~((vm_map_address_t)ARM_TT_L1_OFFMASK)) - ((vm_map_address_t)4 << 30);
++		const vm_map_address_t align_mask = (ARM_TT_L1_SIZE > ((vm_map_address_t)1 << 30))
++		    ? (vm_map_address_t)ARM_TT_TWIG_OFFMASK
++		    : (vm_map_address_t)ARM_TT_L1_OFFMASK;
++		const vm_map_address_t under = (gVirtBase & ~align_mask) - ((vm_map_address_t)4 << 30);
+ 		const vm_map_size_t length = arm_vm_outside_end - arm_vm_outside_base;
++		const vm_map_size_t aligned_len = (length + align_mask) & ~align_mask;
+ 
+-		arm_vm_outside_va = under - ROUND_L1(length);
++		arm_vm_outside_va = under - aligned_len;
+ 		arm_vm_outside_va_end = arm_vm_outside_va + length;
+ 		if (arm_vm_outside_va < VM_MIN_KERNEL_AND_KEXT_ADDRESS + ((vm_map_address_t)4 << 30) || arm_vm_outside_va >= under) {
+ 			panic("%s: no addresses below the static region for the memory outside the span", __func__);
+ 		}
+ 	}

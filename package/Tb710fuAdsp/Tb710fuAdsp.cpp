@@ -70,7 +70,7 @@ constexpr uint32_t kPasAdsp = 1, kPasDtb = 36, kRemotePid = 2, kItemIn = 443, kI
 constexpr uint32_t kItemGlinkDesc = 478, kItemGlinkTx = 479, kItemGlinkRx = 480, kGlinkFifo = 0x4000;
 constexpr uint32_t kSpiIpcc = 229, kSpiRsc = 5;
 constexpr uint32_t kFatal = 1u << 0, kReady = 1u << 1, kHandover = 1u << 2;
-constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16;
+constexpr uint32_t kEvSmp2p = 1, kEvGlink = 2, kEvAop = 4, kEvRsc = 8, kEvSend = 16, kEvQmpReq = 32;
 constexpr unsigned kClients = 8, kQueue = 16, kMessageMax = 1200;
 constexpr char kFirmwareDefault[] = "/private/var/firmware/qcom/sm8650/xiaoxin/gt";
 
@@ -99,6 +99,9 @@ QcomSmem gSmem;
 QcomSmemPartition gPart;
 QcomSmp2p gP2p;
 QcomQmp gQmp;
+volatile int gQmpReady;
+struct QmpReq { char text[QCOM_QMP_MESSAGE]; volatile int pending; volatile int done; volatile int rc; };
+QmpReq gQmpReq;
 QcomGlink gGlink;
 bool gGlinkStarted;
 QcomRscLayout gLayout;
@@ -495,8 +498,39 @@ void serviceGlink() {
     if (up && native_tb710fu_adsp_stats[0] >= StGlink) stage(StChannel);
 }
 
+void serviceQmpReq() {
+    if (!__atomic_load_n(&gQmpReq.pending, __ATOMIC_ACQUIRE)) return;
+    if (gQmp.state != QcomQmpOpen) {
+        gQmpReq.rc = -16;
+        __atomic_store_n(&gQmpReq.pending, 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&gQmpReq.done, 1, __ATOMIC_RELEASE);
+        return;
+    }
+    int s = qcom_qmp_send(&gQmp, gQmpReq.text);
+    int rc = (s < 0) ? s : -60;
+    if (s >= 0) {
+        uint64_t deadline;
+        clock_interval_to_deadline(1000, kMillisecondScale, &deadline);
+        while (qcom_qmp_step(&gQmp) != QcomQmpOpen) {
+            const uint64_t now = mach_absolute_time();
+            if (now >= deadline) break;
+            uint64_t left = 0;
+            absolutetime_to_nanoseconds(deadline - now, &left);
+            const uint32_t w = waitEvents((uint32_t)(left / 1000000) + 1);
+            if (w & kEvAop) qcom_qmp_step(&gQmp);
+            if (w & (kEvSmp2p | kEvGlink)) serviceSmp2p();
+        }
+        if (gQmp.state == QcomQmpOpen) rc = 0;
+        else qcom_qmp_abandon(&gQmp);
+    }
+    gQmpReq.rc = rc;
+    __atomic_store_n(&gQmpReq.pending, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gQmpReq.done, 1, __ATOMIC_RELEASE);
+}
+
 void service(uint32_t bits) {
     if (bits & kEvAop) qcom_qmp_step(&gQmp);
+    if (bits & kEvQmpReq) serviceQmpReq();
     if (bits & (kEvSmp2p | kEvGlink)) serviceSmp2p();
     if (bits & (kEvGlink | kEvSend)) {applyClients(); serviceGlink();}
 }
@@ -660,6 +694,7 @@ bool start() {
         fail(StLoadState, -60); release(dtb); release(adsp); return false;
     }
     stage(StLoadState);
+    __atomic_store_n(&gQmpReady, 1, __ATOMIC_RELEASE);
 
     // A copy of the command database, held only while the levels are looked up (a static copy would sit in the kernel's __DATA).
     struct CmdDbCopy {uint8_t *bytes = static_cast<uint8_t *>(IOMallocData(kCmdDbSize)); ~CmdDbCopy() {if (bytes) IOFreeData(bytes, kCmdDbSize);}} copy;
@@ -789,6 +824,35 @@ extern "C" int tb710fu_power_link_send(Tb710fuPowerLink *c, const void *data, ui
     IOLockUnlock(gClientLock);
     wake(kEvSend);
     return 0;
+}
+
+extern "C" int tb710fu_aoss_qmp_send(const char *text, uint32_t timeout_ms) {
+    if (!text || !text[0] || !gClientLock) return -22;
+    uint32_t waited = 0;
+    while ((!__atomic_load_n(&gQmpReady, __ATOMIC_ACQUIRE) || !gGlinkStarted) && waited < timeout_ms) {
+        IOSleep(10);
+        waited += 10;
+    }
+    if (!__atomic_load_n(&gQmpReady, __ATOMIC_ACQUIRE) || !gGlinkStarted) return -11;
+    IOLockLock(gClientLock);
+    if (__atomic_load_n(&gQmpReq.pending, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gClientLock);
+        return -16;
+    }
+    strlcpy(gQmpReq.text, text, sizeof(gQmpReq.text));
+    gQmpReq.rc = -60;
+    __atomic_store_n(&gQmpReq.done, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gQmpReq.pending, 1, __ATOMIC_RELEASE);
+    IOLockUnlock(gClientLock);
+    wake(kEvQmpReq);
+    uint32_t rem = (timeout_ms > waited) ? (timeout_ms - waited) : 500u;
+    if (rem < 500u) rem = 500u;
+    uint32_t t = 0;
+    while (!__atomic_load_n(&gQmpReq.done, __ATOMIC_ACQUIRE) && t < rem) {
+        IOSleep(5);
+        t += 5;
+    }
+    return __atomic_load_n(&gQmpReq.done, __ATOMIC_ACQUIRE) ? gQmpReq.rc : -60;
 }
 
 extern "C" int tb710fu_adsp_is_ready(void) {

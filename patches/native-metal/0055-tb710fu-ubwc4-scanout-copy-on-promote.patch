@@ -1,0 +1,31 @@
+Subject: [TB710FU] Widen UBWC4 ren copy-on-promote to DontCare and add 3200x2000 nativeSize
+
+When WindowServer hot-promotes a cached swapchain IOSurface from linear to a
+freshly created WC UBWC 4.0 companion inside renderCommandEncoderWithDescriptor:,
+preserve the existing linear pixels for MTLLoadActionDontCare as well as
+MTLLoadActionLoad (anything other than MTLLoadActionClear) so partial-damage
+or scissor-clipped passes never leave untouched tiles solid black. Also
+recognize TB710FU's native 3200x2000 (stride 12800) display geometry in
+nativeSize.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -29887,7 +29887,7 @@
+             const NMV2PhysRange prevRange = baseTex->_physRange;
+             bool createdNewComp = false;
+             nm_v2_try_promote_ws_ubwc_texture(tex, (uint64_t)(uintptr_t)self, "ren", false, &createdNewComp);
+-            if (createdNewComp && att.loadAction == MTLLoadActionLoad && baseTex->_layout == NM_LAYOUT_UBWC_4) {
++            if (createdNewComp && att.loadAction != MTLLoadActionClear && baseTex->_layout == NM_LAYOUT_UBWC_4) {
+                 nm_v2_copy_promoted_linear_to_ubwc(self, baseTex, prevLinear, prevRange);
+             }
+         }
+@@ -42718,7 +42718,8 @@
+         //   DPU), pair it with `iosurface` in kernel `opd2404_note_ubwc_companion`, and store its
+         //   IOSurfaceID in CFSTR("Opd2404UbwcSurfId") so both subsequent producer frames AND cross-
+         //   process WindowServer/screencapture consumers bind the identical UBWC4 companion!
+-        const BOOL nativeSize=desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u;
++        const BOOL nativeSize=(desc.width==3000u && (desc.height==2120u || desc.height==2030u) && bpr==12032u) ||
++                              (desc.width==3200u && desc.height==2000u && bpr==12800u);
+         const BOOL ubwcScanoutSizeOk = nativeSize || (desc.width >= 512u && desc.height >= 512u && allocSize >= (1ULL << 20));
+         const BOOL geomUbwcScanoutEligible =
+             (ubwcScanoutSizeOk && planeCount <= 1u && plane == 0u && !bindBiPlanarYCbCr &&

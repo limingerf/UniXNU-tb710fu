@@ -17,21 +17,24 @@ typedef struct {
     uint32_t level, kbps, acd_present, acd;
 } ShengGmuOpp;
 
-#define SHENG_GPU_OPPS 13u
+#define SHENG_GPU_OPPS_BASE 13u
+#define SHENG_GPU_OPPS 15u
 static const ShengGmuOpp sheng_gpu_opps[SHENG_GPU_OPPS] = {
-    {        0ull, 0x000u,        0u, 0, 0},
-    {231000000ull, 0x034u,  2136718u, 0, 0},
-    {310000000ull, 0x038u,  2136718u, 0, 0},
-    {366000000ull, 0x03cu,  6074218u, 0, 0},
-    {422000000ull, 0x040u,  8171875u, 0, 0},
-    {500000000ull, 0x050u,  8171875u, 0, 0},
-    {578000000ull, 0x080u,  8171875u, 0, 0},
-    {629000000ull, 0x090u, 10687500u, 0, 0},
-    {680000000ull, 0x0c0u, 12449218u, 0, 0},
-    {720000000ull, 0x0e0u, 12449218u, 0, 0},
-    {770000000ull, 0x100u, 12449218u, 0, 0},
-    {834000000ull, 0x140u, 14398437u, 0, 0},
-    {903000000ull, 0x180u, 16500000u, 0, 0},
+    {         0ull, 0x000u,        0u, 0, 0x00000000u},
+    { 231000000ull, 0x034u,  2136718u, 1, 0xc82f5ffdu},
+    { 310000000ull, 0x038u,  2136718u, 1, 0xc82c5ffdu},
+    { 366000000ull, 0x03cu,  6074218u, 1, 0xc02e5ffdu},
+    { 422000000ull, 0x040u,  8171875u, 1, 0xc02d5ffdu},
+    { 500000000ull, 0x050u,  8171875u, 1, 0xc02a5ffdu},
+    { 578000000ull, 0x080u,  8171875u, 1, 0x882c5ffdu},
+    { 629000000ull, 0x090u, 10687500u, 1, 0x882a5ffdu},
+    { 680000000ull, 0x0c0u, 12449218u, 1, 0x882a5ffdu},
+    { 720000000ull, 0x0e0u, 12449218u, 1, 0x882a5ffdu},
+    { 770000000ull, 0x100u, 12449218u, 1, 0x882a5ffdu},
+    { 834000000ull, 0x140u, 14398437u, 1, 0x882a5ffdu},
+    { 903000000ull, 0x180u, 16500000u, 1, 0x882a5ffdu},
+    { 950000000ull, 0x1a0u, 14398437u, 0, 0x00000000u},
+    {1000000000ull, 0x1a0u, 16500000u, 1, 0x882a5ffdu},
 };
 
 #define SHENG_GMU_OPPS 3u

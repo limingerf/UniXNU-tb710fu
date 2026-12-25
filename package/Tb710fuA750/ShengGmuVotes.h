@@ -14,6 +14,7 @@ typedef struct {
     ShengGmuBcmInput sh0,mc0,acv;
     uint32_t cn0_address;
     unsigned enable_acd,enable_ifpc;
+    unsigned max_opps; /* 0 -> SHENG_GPU_OPPS_BASE (13: 231..903 MHz); 15 -> 231..1000 MHz (bin 0) */
 } ShengGmuVoteInputs;
 /* Build only CPU-side configuration from pinned board OPP/catalog policy and
  * actual cmd-db data supplied by the platform. No device read/write occurs.

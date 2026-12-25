@@ -1,9 +1,8 @@
 # Audio: Awinic AW88461 speakers and the ADSP's playback and capture graphs
 
-Status: the audio subsystem is **host-verified and compile-ready**, not device-verified. Nothing in this package has
-run on the tablet yet; `audio=0` is the default and touches no hardware. What each stage does, what a green stage
-does *not* prove, and the two facts that can only be settled on hardware (the AW88461 wire byte order and the GPR
-domain numbers) are below.
+PL262 booted with the new speaker HAL on TB710FU running macOS 27.3. The audio service
+reported stage 4 with no error. The [output state test](#speaker-volume-and-mute)
+covers a reboot and silent playback. The sections below also document earlier bring-up stages.
 
 | Piece | State |
 |---|---|
@@ -12,7 +11,7 @@ domain numbers) are below.
 | GPR codec over the existing `adsp_apps` GLINK client | implemented, host tests cover header, routing, refusals |
 | AudioReach APM graph (speaker TDM playback + codec-DMA capture) | implemented, host tests cover playback-only and optional capture sequences |
 | macOS service (`IOService` + `IOUserClient`) | implemented, **no IOAudioFamily link symbol** (static audit + link assertion) |
-| CoreAudio HAL plugin | **not in this repository**; the ABI it would speak is `Tb710fuAudioAbi.h` |
+| CoreAudio HAL plugin | [Tb710fuAudioPlugIn.c](../hal/Tb710fuAudioPlugIn.c) uses `Tb710fuAudioAbi.h` v4 |
 | Sound on the device | stage `audio=4` on hardware, after the ADSP and the ACF file are in place |
 
 ## Where every number comes from
@@ -227,21 +226,44 @@ named in code.
 
 The ABI (`Tb710fuAudioAbi.h`):
 
-- IORegistry property `"tb710fu-audio"` = magic `0x54413130` ("TA10"), version `3`; provider class
+- IORegistry property `"tb710fu-audio"` = magic `0x54413130` ("TA10"), version `4`, provider class
   `Tb710fuAudioDevice`, user client class `Tb710fuAudioUserClient`.
 - `clientMemoryForType(0)` returns one physically contiguous region of
-  `64 (header) + 4 × 4096` bytes; the header (`Tb710fuAudioSharedHeader`, exactly 64 bytes, asserted) carries
+  `64 (header) + 2 × 4 × 1920` bytes for the header, playback and capture. The header carries
   magic/version/sizes and four counters (`produced`, `consumed`, `captured`, `fetched`).
-- Chunks are 4,096 bytes = 1024 frames of 2 channels × 16 bit (21.33 ms at 48 kHz); the DSP side is 32-bit TDM,
+- Chunks are 1,920 bytes = 480 frames of 2 channels × 16 bit (10 ms at 48 kHz). The DSP side is 32-bit TDM,
   so the service's fader and the DSP's converter are what bridge 16-bit stereo client audio to the four 32-bit
   slots. `TB710FU_AUDIO_FRAMES_PER_CHUNK` derives from the client format for exactly this reason.
 - Selectors: 0 `GetStatus` (`Tb710fuAudioStatus` out), 1 `SetVolume` (dB, 0..-96), 2 `SetMute`, 3 `Start`
   (1 playback, 2 capture, 3 both), 4 `Stop`, 5 `CommitPlayback` (chunk index: applies gain, copies into the DSP
-  buffer, sends a WRITE), 6 `FetchCapture` (reserved, returns unsupported), 7 `GetText` (the last bring-up line, 256 bytes).
+  buffer, sends a WRITE), 6 `FetchCapture` (chunk index), 7 `GetText` (the last bring-up line, 256 bytes).
 
-A CoreAudio HAL plugin is not part of this repository. It would match on the provider class, open the user client,
-`IOConnectCallStructMethod` selectors 0/5/6, and map the shared region through `IOConnectMapMemory64`. The ABI is
-fixed-width and byte-order-explicit so such a plugin cannot drift from the kext without failing the host test.
+## Speaker volume and mute
+
+Older HAL versions initialized the output scalar to 0.85 with mute off on every load.
+The kernel started at 0 dB and only received a new gain when the slider moved.
+PL262 stores the scalar and mute flag together under `Tb710fuSpeakersUID.output.v1`
+using the AudioServerPlugIn host's storage callbacks. On first install or an invalid
+record the device defaults to 0% and muted. Microphone gain is independent.
+
+The HAL maps the shared region with `IOConnectMapMemory64` and applies the saved pair
+at initialization and before the first stream starts. Muted output is silenced before
+setting gain. Otherwise the gain must succeed before unmuting. Storage callbacks run
+outside the audio loop and the state mutex. The status field `volume_db` reports the
+positive magnitude of attenuation, so a value of 36 means −36 dB.
+
+Build the bundle on the tablet with `python3 scripts/build-tb710fu-audio-hal.py OUTDIR`.
+Include its three files in the boot addon and its CDHash in the trust cache.
+The boot installer can restore the bundled version over a local file replacement.
+The [mock host test](../tests/tb710fu_audio_output_test.c) covers missing and corrupt
+records, gain and mute order, a late service, failed writes and failed stream starts.
+
+On hardware, setting the scalar to 0.125 while muted and restarting macOS restored
+0.125 and mute at the login screen, before the first playback write. The service
+reported 36 dB attenuation and mute. After restoring 0% and mute, a two-second
+zero-filled stream completed 277 writes with 96 dB attenuation and mute still set.
+The unmuted restart path was tested with the mock host. This run did not play an
+audible signal or record microphone input.
 
 ## Boot arguments
 
@@ -348,7 +370,7 @@ python3 scripts/build-tb710fu-audio.py          # on the macOS kernel runner, af
 ```
 
 The host check compiles the seven portable C modules and `tests/tb710fu_audio_test.c` with
-`-std=c11 -Wall -Wextra -Werror` plus AddressSanitizer/UndefinedBehaviorSanitizer, then runs 324 assertions: ACF
+`-std=c11 -Wall -Wextra -Werror` plus AddressSanitizer/UndefinedBehaviorSanitizer. PL262 passed 813 checks with the stock ACF, covering the ACF
 container (including the real 3,504-byte file), GENI framing and NACK/cancel paths, amplifier probe/load/mute/volume
 against a fake register file, GPR header and refusals, every AudioReach builder (including the exact map size), the
 19-step engine against a fake APM (including a refusal, two retries then a timeout, and chunk writes), and the ABI

@@ -1,0 +1,91 @@
+Subject: [TB710FU tests] Validate batched VFD writes on the NativeMetal main fixture
+
+Origin-Commit: e276d9a7e7e23dcb16dacec585eafc67e9011259
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/cpp/pm4-a740/tests/pm4_a740_test.cpp
++++ b/cpp/pm4-a740/tests/pm4_a740_test.cpp
+@@ -783,6 +783,7 @@
+     }
+ }
+
++std::vector<std::pair<uint32_t,uint32_t>> extract_reg_writes(const uint32_t *, uint32_t);
+ void test_phase3_layer1_sysmem_3d_and_negatives(const char *rd_3d_path) {
+     const uint64_t as_gen = 7;
+     NmA740Tiled63Layout d_tiled{};
+@@ -1189,6 +1190,64 @@
+     // #214.1: Verify ZERO non-context regs inside CP_CONTEXT_REG_BUNCH and WFI+PKT4 RB_CCU_CNTL.
+     assert_no_non_context_reg_in_crb_and_ccu_cntl_wfi(res.words, res.word_count, true);
+     nm_pm4_a740_result_free(&res);
++
++    // Check the expanded register stream, independent of how PKT4s are grouped.
++    {
++        auto layout = vi;
++        layout.binding_count = layout.attr_count = 16;
++        for (uint32_t i = 0; i < 16; ++i) {
++            layout.bindings[i] = vi.bindings[0];
++            layout.bindings[i].va += 64u * i;
++            layout.bindings[i].size_bytes = 4096 - 64u * i;
++            layout.bindings[i].stride = 16u + 4u * i;
++            layout.attrs[i] = vi.attrs[0];
++            layout.attrs[i].buffer_index = i;
++            layout.attrs[i].dst_regid = 4u * i;
++        }
++        layout.attrs[0].vertex_format = NM_VTX_FMT_USHORT2;
++        layout.attrs[0].dst_regid |= 0x1000u;
++        layout.attrs[1].vertex_format = NM_VTX_FMT_USHORT2;
++        auto list = cmds;
++        list[3].payload_offset = push_pod(layout).first;
++        list[11].inline_args[1] |= 3u;
++        list[11].inline_args[2] |= 17ull << 32;
++        list[12].inline_args[3] = (29ull << 32) | uint32_t(-5);
++        auto blob = build_batch(as_gen, list, ress, rels, {}, payload);
++        NmPm4EmitConfig config{8192, 256, 1024, 128, NM_ADRENO750_CHIP_ID, 0};
++        NmPm4SegmentedResult output{};
++        assert(nm_pm4_a740_emit_batch(blob.data(), blob.size(), as_gen, &config, &output) == NM_EMIT_OK);
++        auto writes = extract_reg_writes(output.words, output.word_count);
++        std::vector<uint32_t> offsets;
++        auto has = [&](uint32_t reg, uint32_t value) {
++            for (auto [r, v] : writes) if (r == reg && v == value) return true;
++            return false;
++        };
++        for (auto [reg, val] : writes) {
++            if (reg == REG_A6XX_VFD_INDEX_OFFSET || reg == REG_A6XX_VFD_INSTANCE_START_OFFSET)
++                offsets.push_back(val);
++        }
++        assert(offsets.size() >= 4);
++        assert((std::vector<uint32_t>(offsets.end() - 4, offsets.end()) ==
++                std::vector<uint32_t>{3, 17, uint32_t(-5), 29}));
++        for (uint32_t i = 0; i < 16; ++i) {
++            const auto &b = layout.bindings[i];
++            const auto base = REG_A6XX_VFD_VERTEX_BUFFER(i);
++            assert(has(base, uint32_t(b.va)));
++            assert(has(base + 1, uint32_t(b.va >> 32)));
++            assert(has(base + 2, uint32_t(b.size_bytes)));
++            assert(has(base + 3, b.stride));
++            assert(has(REG_A6XX_VFD_FETCH_INSTR(i) + 1, 1));
++            bool found = false;
++            for (auto [reg, val] : writes)
++                if (reg == REG_A6XX_VFD_FETCH_INSTR(i) && (val & 0xfu) == i) {
++                    if (i < 2) assert(bool(val & A6XX_VFD_FETCH_INSTR_INSTR_FLOAT) == (i == 0));
++                    found = true;
++                }
++            assert(found);
++        }
++        nm_pm4_a740_result_free(&output);
++        puts("TB710FU VFD 16-slot and signed draw checks passed");
++    }
+
+     // Negative 1: Unmatched GMEM BEGIN_PASS (no END_PASS) rejected strictly (Contract 3)
+     {
+@@ -16021,6 +16080,10 @@
+ }
+
+ int main(int argc, char **argv) {
++    if (argc == 2 && !std::strcmp(argv[1], "--tb710fu-vfd")) {
++        test_phase3_layer1_sysmem_3d_and_negatives(nullptr);
++        return 0;
++    }
+     test_standalone_scanout();
+     if (argc == 2 && !std::strcmp(argv[1], "--scanout-only")) return 0;
+     const char *full_rd = (argc >= 2) ? argv[1] : nullptr;

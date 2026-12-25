@@ -8,10 +8,12 @@ AdrenoHfiStartupStatus ShengGmuBuildStartup(const ShengGmuVoteInputs *in,AdrenoH
         (!in->gmxc_present && (in->gmxc.data || in->gmxc.bytes)))return AdrenoHfiStartupInvalid;
     AdrenoHfiStartupConfig c={0};uint32_t votes[16],levels[16];
     const ShengGmuAux *gpu_secondary=in->gmxc_present?&in->gmxc:&in->mx;
-    for(unsigned i=0;i<SHENG_GPU_OPPS;++i)levels[i]=sheng_gpu_opps[i].level;
-    if(AdrenoHfiArcVotes(levels,SHENG_GPU_OPPS,in->gfx.data,in->gfx.bytes,
+    const unsigned gpu_opps = (in->max_opps >= 5u && in->max_opps <= SHENG_GPU_OPPS)
+        ? in->max_opps : SHENG_GPU_OPPS_BASE;
+    for(unsigned i=0;i<gpu_opps;++i)levels[i]=sheng_gpu_opps[i].level;
+    if(AdrenoHfiArcVotes(levels,gpu_opps,in->gfx.data,in->gfx.bytes,
         gpu_secondary->data,gpu_secondary->bytes,votes,16))return AdrenoHfiStartupInvalid;
-    c.gpu_count=SHENG_GPU_OPPS;
+    c.gpu_count=gpu_opps;
     for(unsigned i=0;i<c.gpu_count;++i) {
         c.gpu[i]=(AdrenoHfiPerformanceLevel){sheng_gpu_opps[i].hz,votes[i]};
         if(in->enable_acd && sheng_gpu_opps[i].acd_present) {

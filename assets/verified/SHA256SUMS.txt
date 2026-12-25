@@ -1,2 +1,3 @@
-﻿6e20591999e1642b65b32dadacdfb9628a3fc1e4d45808d3bb46d9c7c35d2b04  v55-nativemetal-touch-wifi-bt.gpuaddon
+6e20591999e1642b65b32dadacdfb9628a3fc1e4d45808d3bb46d9c7c35d2b04  v55-nativemetal-touch-wifi-bt.gpuaddon
 da96cb590f3044ef2e56b8017d20e8758b7d59e012666ebe89401a5bb00f4a2c  v55-nativemetal-touch-wifi.trustcache
+27afc7f883ec2eaef81379093297fc6e9cc110fa814e18f23c62bede095e3c52  sensors.pack

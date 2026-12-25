@@ -20,6 +20,7 @@ patch_series = [
   "device:patches/pre-os/series",
   "os:patches/xnu/series",
   "device:patches/xnu/core/series",
+  "device:patches/xnu/platform/series",
   "device:patches/xnu/gpu-abi/series",
 ]
 archives = [
@@ -135,11 +136,10 @@ kernel_args = [
   "kt_fixed_zones=120",
   "-no_slto_panic",
   "use_contiguous_hint=0",
-  "vm_compression_limit=1572864",
   "native-source-storage=1",
   "native-ufs-root=1",
   "tb710fu-cdc=1",
-  "kc-segment-release=0",
+  "kc-segment-release=1",
   "tb710fu-root-partition=unixnu",
   "smp=1",
   "armcpu-edge=1",
@@ -148,6 +148,7 @@ kernel_args = [
   "data-persist=2",
   "apfs-boot-shim=1",
   "disable-watchdogd=1",
+  "-wdt_no_pmu",
   "aks=1",
   "aks-sls=3",
   "acm_fastsim=1",
@@ -155,7 +156,7 @@ kernel_args = [
   "no-lc=1",
   "timebase-hz=24000000",
   "timebase-user=1",
-  "kern.maxvnodes=65536",
+  "kern.maxvnodes=98304",
   "sched_preemption_disable_debug_mode=0",
   "interrupt-masked-debug-mode=0",
   "tb710fu-gop=1",
@@ -183,9 +184,8 @@ kernel_args = [
   "tb710fu-touch=3",
   "tb710fu-keys=1",
   "tb710fu-backlight=2",
-  "diag=1",
   "tum=g",
-  "tb710fu-gop-frame=1",
+  "-noprogress",
   "dpu-scanout=2",
   "wifi=5",
   "bt=4",
@@ -195,11 +195,18 @@ kernel_args = [
 # hash mismatch and WindowServer SIGBUS whenever a sibling 4 KiB page faults later.
 # With sRGB product gamut + IOMFBCompressionSupport=0, WindowServer already presents 8-bit BGRA.
 
+[adt.chosen.bytes]
+# Valid empty v2 SCfg header (same 24-byte record as tools/adt_desktop_identity.py).
+# Prevents libMobileGestalt sysconfig.c from falling back to a 5-second synchronous
+# AppleDiagnosticDataAccessReadOnly IOService wait on every AppKit app/extension launch.
+syscfg-v2-data = "676643531800000018000000000002000000000000000000"
+
 [adt.product.string]
 # Override inherited Mac17,11 PROLED XDR gamut (Rec2020 / P3A) so WindowServer does not select
 # 64-bit wide-gamut '&w4a' framebuffers rejected by the 8-bit GOP scanout path.
 artwork-display-gamut = "sRGB"
 ideal-screen-colorspace = "sRGB"
+product-soc-name = "Qualcomm Snapdragon 8 Gen 3"
 
 [adt.product.u32]
 # TB710FU panel has no MacBook Pro camera notch; clear inherited Mac17,11 cutout flag.
@@ -210,4 +217,4 @@ chip_id = "0x6050"
 owned_memory_size = "0x280000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
-owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000"]
+owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000", "0x880000000:0x200000"]

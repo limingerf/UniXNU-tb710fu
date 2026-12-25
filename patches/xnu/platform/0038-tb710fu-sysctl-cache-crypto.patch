@@ -1,0 +1,51 @@
+diff --git a/pexpert/pexpert/arm64/BCM2837.h b/pexpert/pexpert/arm64/BCM2837.h
+index 5a5574e..3dac207 100644
+--- a/pexpert/pexpert/arm64/BCM2837.h
++++ b/pexpert/pexpert/arm64/BCM2837.h
+@@ -17,6 +17,21 @@
+ #define __ARM_COHERENT_CACHE__    1
+ #define __ARM_DEBUG__             7
+ #define __ARM64_PMAP_SUBPAGE_L1__ 1
++/*
++ * TB710FU is an SM8650Q-AB arm64 target.  The architectural AES, PMULL,
++ * SHA1, and SHA256 instructions execute successfully on all six cores, but
++ * the generic BCM2837 board profile otherwise leaves this feature gate unset.
++ * Keep the commpage and hw.optional.arm.FEAT_* values truthful so userspace
++ * crypto libraries do not select their software fallback.
++ */
++#define __ARM_V8_CRYPTO_EXTENSIONS__ 1
++/* The vendor cache descriptor is not usable by XNU's generic CCSIDR reader.
++ * These measured byte sizes cover the two cluster types exposed by the legacy
++ * BCM2837 topology.  The P record uses A720 because XNU has one P cache record
++ * even though the board has separate A720 and X4 frequency domains. */
++#define TB710FU_L1_CACHE_SIZE         65536U
++#define TB710FU_E_L2_CACHE_SIZE       262144U
++#define TB710FU_P_L2_CACHE_SIZE       524288U
+ 
+ /* Native ARMv8.1+ targets select PAN explicitly; the original A53 target has none. */
+ #if defined(XNU_NATIVE_PAN) && XNU_NATIVE_PAN
+diff --git a/osfmk/arm/cpuid.c b/osfmk/arm/cpuid.c
+index 2b838e7..144adb6 100644
+--- a/osfmk/arm/cpuid.c
++++ b/osfmk/arm/cpuid.c
+@@ -525,6 +525,20 @@ do_cacheid(void)
+ 		cpuid_cache_info_p->c_isize = (arm_cache_ccsidr_info.bits.NumSets + 1) * c_linesz * c_assoc;
+ 	}
+ 
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	/* The TB710FU vendor ADT reports placeholder cache geometry, which the
++	 * CCSIDR path faithfully exposes as 256/768-byte caches.  Override only
++	 * this board profile with measured byte sizes. */
++	cpuid_cache_info_p->c_linesz = 64;
++	cpuid_cache_info_p->c_isize = TB710FU_L1_CACHE_SIZE;
++	cpuid_cache_info_p->c_dsize = TB710FU_L1_CACHE_SIZE;
++	cpuid_cache_info_p->c_l2size = (cluster_type == CLUSTER_TYPE_E) ?
++	    TB710FU_E_L2_CACHE_SIZE : TB710FU_P_L2_CACHE_SIZE;
++	cpuid_cache_info_p->c_inner_cache_size = cpuid_cache_info_p->c_dsize;
++	cpuid_cache_info_p->c_bulksize_op = cpuid_cache_info_p->c_l2size;
++	vm_cache_geometry_colors = cpuid_cache_info_p->c_l2size / PAGE_SIZE;
++#endif
++
+ 	if (cpuid_cache_info_p == cpuid_cache_info_boot_cpu) {
+ 		cpuid_cache_info_p->c_valid = true;
+ 	} else {

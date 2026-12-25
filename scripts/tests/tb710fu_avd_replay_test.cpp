@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+#include "AvdReplay.h"
+#include <cassert>
+#include <cstring>
+using namespace avd26;
+
+int main() {
+    Replay r;
+    uint8_t create[464] = {128,0,0,0,96,0,0,0,6,0,0,4,4}, reply[200] = {};
+    uint8_t params[] = {0,0,0,2,0x67,1};
+    auto open = [&] { return r.create({create,464},{reply,200},{params,6},Codec::AVC,96); };
+    reply[0x48] = 128;
+    reply[0x4c] = 96;
+    reply[0x40] = 0x1a;
+    assert(!open());
+    uint8_t receiver[16] = {1};
+    uint64_t refs[8] = {};
+    assert(!r.receiver({receiver,16},refs,8));
+    receiver[8] = 1;
+    refs[7] = 1;
+    assert(!r.receiver({receiver,16},refs,8));
+    refs[7] = 0;
+    assert(r.receiver({receiver,16},refs,8) && !r.receiver({receiver,16},refs,8));
+    reply[0x40] = 12;
+    assert(!open());
+    reply[0x40] = 13;
+    assert(!open());
+    reply[0x40] = 0x1a;
+    reply[0x44] = 7;
+    ParsedSession fields{};
+    assert(!ParsedSession::read({reply,199}, fields));
+    assert(ParsedSession::read({reply,200}, fields) && fields.parameter22 == 7);
+    assert(!r.create({create,464},{reply,200},{params,6},Codec::AVC,97));
+    reply[0x48] = 63;
+    assert(!open());
+    reply[0x48] = 128;
+    reply[0xc4] = 1;
+    assert(!open());
+    reply[0xc4] = 0;
+    reply[0xb0] = 1;
+    reply[0x60] = 64;
+    reply[0x68] = 1;
+    reply[0x69] = reply[0x6a] = 2;
+    assert(ParsedSession::read({reply,200}, fields) && fields.supportsReplay(Codec::HEVC));
+    fields.chromaDepthMinus8 = 0;
+    assert(!fields.supportsReplay(Codec::HEVC));
+    assert(open() && !open());
+
+    uint8_t map[48] = {7}, desc[184] = {}, dst[18432] = {}, pixels[18432] = {17};
+    map[8] = map[40] = 1;
+    map[20] = 3;
+    desc[0x98] = 7;
+    desc[0xa8] = 3;
+    iris::Picture nv{18432,{0,128,96},{12288,128,48},false};
+    uint8_t lookup[0xc68] = {};
+    lookup[0x18] = 7;
+    lookup[0x21] = 72;
+    lookup[0x58] = 2;
+    lookup[0x88] = lookup[0xa8] = lookup[0x140] = 128;
+    lookup[0x90] = 96;
+    lookup[0x128] = 48;
+    lookup[0x120] = 64;
+    lookup[0x139] = 48;
+    auto bind = [&] { return r.map({map,48},{desc,176},7,{lookup,sizeof lookup},dst,sizeof dst); };
+    assert(!bind());
+    memcpy(lookup+0x48,"v024",4); // little-endian 420v
+    lookup[0x18] = 8;
+    assert(!bind());
+    lookup[0x18] = 7;
+    lookup[0x139] = 47;
+    assert(!bind());
+    lookup[0x139] = 48;
+    lookup[0x120] = 1;
+    assert(!bind());
+    lookup[0x120] = 64;
+    map[28] = 1;
+    assert(!bind());
+    map[28] = 0;
+    assert(bind() && !bind());
+
+    uint8_t codedMap[48] = {255,255,255,255}, codedDesc[176] = {23};
+    uint8_t sample[] = {0,0,0,2,0x65,4}, out[12] = {}, cmd[2888] = {};
+    codedMap[32] = 6;
+    CodedBuffer coded;
+    assert(coded.bind({codedMap,48},{codedDesc,176},{sample,6}));
+    memcpy(cmd+16,codedDesc,176);
+    cmd[0x160] = 6;
+    cmd[0x128] = cmd[0x154] = 7;
+    cmd[0x12c] = 17;
+    uint32_t n = 0;
+    auto submit = [&](unsigned limit) { return r.submit({cmd,2888},coded,out,limit,n); };
+    cmd[0x130] = 51;
+    assert(!submit(12));
+    cmd[0x130] = 0;
+    assert(!submit(11) && !n);
+    assert(submit(12) && n == 12 && out[4] == 0x67 && out[10] == 0x65);
+    uint64_t args[] = {0,17,0,1,0,0};
+    auto finish = [&] { return r.receive(0,args,6,nv,pixels,sizeof pixels); };
+    assert(finish() && dst[0] == 17 && !finish());
+    cmd[0x12c] = 33;
+    assert(submit(6) && n == 6 && out[4] == 0x65);
+    r.drain();
+    uint8_t zero[4] = {};
+    assert(!r.destroy({zero,4}) && !r.unmap({desc,184}) && !finish());
+    args[1] = 33;
+    args[2] = 0x13b;
+    assert(!finish());
+    args[2] = 0;
+    assert(finish() && !submit(12) && r.unmap({desc,184}));
+    assert(r.destroy({zero,4}) && !finish() && !open());
+}

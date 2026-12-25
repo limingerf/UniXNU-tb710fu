@@ -1,0 +1,24 @@
+Subject: [PATCH] Expand DPU SMMU scanout window from 4 to 8 slots for UBWC 4.0 companions
+
+Each linear WindowServer IOSurface occupies one of slots 0..3
+(0x10000000..0x18000000, 32 MiB each). Expanding kDpuSlots from 4 to 8 adds
+four dedicated 32 MiB companion slots 4..7 (0x18000000..0x20000000) so the
+SM8650 DPU can scan out UBWC 4.0 companion surfaces directly alongside the
+existing linear slots without evicting them or reallocating tables.
+
+All 128 L3 tables (indices 128..255) remain inside L1[0] (0..1 GiB) and
+dpuEnable() dynamically sizes the contiguous table buffer to
+(2 + kDpuSlots * kDpuSlotTables) * 4096 = 520 KiB.
+diff --git a/NativeUfs.cpp b/NativeUfs.cpp
+index 44c9a0f..e9b4a1c 100644
+--- a/NativeUfs.cpp
++++ b/NativeUfs.cpp
+@@ -306,7 +306,7 @@ extern "C" volatile uint32_t native_ufs_dpu_smmu[24];
+ extern "C" volatile uint32_t native_ufs_dpu_state;
+ extern "C" volatile uint32_t native_ufs_dpu_check[8];
+ // The display bank's stage 1 table: L1, then L2 for the first GiB, then kDpuSlots * kDpuSlotTables L3 tables (one per 2 MiB of a slot).
+-constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 4, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
++constexpr uint32_t kDpuWindow = 0x10000000U, kDpuSlots = 8, kDpuSlotBytes = 32U << 20, kDpuSlotTables = kDpuSlotBytes >> 21;
+ static uint64_t *gDpuTables;
+ static uintptr_t gDpuCb;
+ static IOLock *gDpuLock;

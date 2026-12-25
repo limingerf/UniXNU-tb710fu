@@ -1,0 +1,86 @@
+Subject: [PATCH] tb710fu: enable desktop safe reaper and adapt 0019 idle compressor to 16 KiB pages
+
+Origin-Commit: bbb6f5c1b9e832f82a8c7470c66fc77275ab20c3
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+
+1. Enable MEMORYSTATUS_REAPER_ENABLED_DEFAULT on XNU_TARGET_OS_OSX && CONFIG_JETSAM
+   so long-idle background processes in JETSAM_PRIORITY_IDLE (>= 300s, low/unknown
+   relaunch priority) are reaped safely under memory shortage without touching
+   active or foreground desktop apps.
+2. Adapt 0019's vm_pageout_idle_compress worker to native 16 KiB pages
+   (PAGE_SHIFT == 14) by removing the PAGE_SHIFT != 12 early exit and scaling
+   sub-batch/batch/fast-tick page budgets from MiB via PAGE_SHIFT for byte parity.
+
+diff --git a/bsd/kern/kern_memorystatus.c b/bsd/kern/kern_memorystatus.c
+index ad7f1a0..0f86a11 100644
+--- a/bsd/kern/kern_memorystatus.c
++++ b/bsd/kern/kern_memorystatus.c
+@@ -304,7 +304,7 @@ _memstat_write_memlimit_to_ledger_locked(proc_t p, bool is_active, bool drop_loc
+ #define MEMORYSTATUS_REAPER_RATIO_NUM 4UL
+ #define MEMORYSTATUS_REAPER_RATIO_DENOM 1UL
+ 
+-#if (XNU_TARGET_OS_IOS && !XNU_TARGET_OS_XR) || XNU_TARGET_OS_WATCH
++#if (XNU_TARGET_OS_IOS && !XNU_TARGET_OS_XR) || XNU_TARGET_OS_WATCH || (XNU_TARGET_OS_OSX && CONFIG_JETSAM)
+ #define MEMORYSTATUS_REAPER_ENABLED_DEFAULT TRUE
+ #else
+ #define MEMORYSTATUS_REAPER_ENABLED_DEFAULT FALSE
+diff --git a/osfmk/vm/vm_pageout.c b/osfmk/vm/vm_pageout.c
+index 59f4178..90392f6 100644
+--- a/osfmk/vm/vm_pageout.c
++++ b/osfmk/vm/vm_pageout.c
+@@ -6028,12 +6028,12 @@ vm_pageout(void)
+  * vm_idle_compress_batch_pages total per tick, re-checking all memory/compressor/free/
+  * hibernation guards before every sub-batch, and never calling vm_consider_swapping().
+  */
+-#define VM_IDLE_COMPRESS_SUBBATCH_PAGES 4096u
++#define VM_IDLE_COMPRESS_SUBBATCH_PAGES ((16u << 20) >> PAGE_SHIFT)
+ #define VM_IDLE_COMPRESS_BACKOFF_STREAK 12u
+ 
+ static uint32_t vm_idle_compress_target_mb = 3200;
+ static uint32_t vm_idle_compress_interval_sec = 3;
+-static uint32_t vm_idle_compress_batch_pages = 32768;
++static uint32_t vm_idle_compress_batch_pages = 0;
+ static uint32_t vm_idle_compress_max_comp_mb = 1024;
+ static uint32_t vm_idle_compress_startup_delay_sec = 30;
+ static uint32_t vm_idle_compress_wait_event = 0;
+@@ -6240,7 +6240,7 @@ vm_pageout_idle_compress_thread(void *param __unused, wait_result_t wr __unused)
+ 		 * Trim briskly while cold pages compress; allow one clock sweep of ref-bit
+ 		 * clearing before backing off on genuinely hot working sets.
+ 		 */
+-		if (moved >= 512u) {
++		if (moved >= ((2u << 20) >> PAGE_SHIFT)) {
+ 			zero_move_streak = 0;
+ 			if (sleep_sec > 2u) {
+ 				sleep_sec = 2u;
+@@ -6265,10 +6265,13 @@ vm_pageout_idle_compress_thread(void *param __unused, wait_result_t wr __unused)
+ static void
+ vm_pageout_idle_compress_start(void)
+ {
+-	if (!VM_CONFIG_COMPRESSOR_IS_PRESENT || PAGE_SHIFT != 12 ||
++	if (!VM_CONFIG_COMPRESSOR_IS_PRESENT || (PAGE_SHIFT != 12 && PAGE_SHIFT != 14) ||
+ 	    max_mem <= (4ULL * 1024ULL * 1024ULL * 1024ULL)) {
+ 		return;
+ 	}
++	if (vm_idle_compress_batch_pages == 0u) {
++		vm_idle_compress_batch_pages = (128u << 20) >> PAGE_SHIFT;
++	}
+ 	PE_parse_boot_argn("vm_idle_compress_target_mb",
+ 	    &vm_idle_compress_target_mb, sizeof(vm_idle_compress_target_mb));
+ 	PE_parse_boot_argn("vm_idle_compress_interval_sec",
+@@ -6291,10 +6294,12 @@ vm_pageout_idle_compress_start(void)
+ 	} else if (vm_idle_compress_interval_sec > 60u) {
+ 		vm_idle_compress_interval_sec = 60u;
+ 	}
+-	if (vm_idle_compress_batch_pages < 256u) {
+-		vm_idle_compress_batch_pages = 256u;
+-	} else if (vm_idle_compress_batch_pages > 65536u) {
+-		vm_idle_compress_batch_pages = 65536u;
++	const uint32_t min_batch_pages = (1u << 20) >> PAGE_SHIFT;
++	const uint32_t max_batch_pages = (256u << 20) >> PAGE_SHIFT;
++	if (vm_idle_compress_batch_pages < min_batch_pages) {
++		vm_idle_compress_batch_pages = min_batch_pages;
++	} else if (vm_idle_compress_batch_pages > max_batch_pages) {
++		vm_idle_compress_batch_pages = max_batch_pages;
+ 	}
+ 	if (vm_idle_compress_max_comp_mb < 128u) {
+ 		vm_idle_compress_max_comp_mb = 128u;

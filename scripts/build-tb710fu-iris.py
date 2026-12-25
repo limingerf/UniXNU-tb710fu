@@ -215,6 +215,7 @@ def main():
         stage / 'kernel/IrisMedia.cpp',
         stage / 'kernel/VtHost.cpp',
         stage / 'kernel/VtParavirt.cpp',
+        stage / 'kernel/AvdProvider.cpp',
     ]
 
     for source in cpp_sources:
@@ -230,9 +231,9 @@ def main():
         if result.returncode:
             raise SystemExit(f'{source.name}:\n{result.stdout[-6000:]}')
         target.check_object(output.read_bytes(), source.name)
-        if source.name == 'VtParavirt.cpp':
-            late = OUT / 'VtParavirt.late.o'
-            defer_constructor(output, late, '__GLOBAL__sub_I_VtParavirt.cpp')
+        if source.name in ('VtParavirt.cpp', 'AvdProvider.cpp'):
+            late = OUT / (source.stem + '.late.o')
+            defer_constructor(output, late, '__GLOBAL__sub_I_' + source.name)
             objects.append(late)
         else:
             objects.append(output)

@@ -1,0 +1,13 @@
+diff --git a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+index e35fd91..cc28897 100644
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -26453,7 +26453,7 @@ static BOOL nm_v2_cb_desc_arena_slice_fast(
+             nm_v2_diag_logf("submit #%llu rc=%d fence=%llu draws=%u dispatches=%u segs=%lu detail=%s",
+                             (unsigned long long)subNo, commitRc, (unsigned long long)submittedFence,
+                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count, detail);
+-        } else if (sLogAllSubmits || subNo <= 16ULL || (nm_v2_diag_sky_enabled() && _diagDrawCount > 2000u)) {
++        } else if (sLogAllSubmits || (nm_v2_diag_sky_enabled() && _diagDrawCount > 2000u)) {
+             nm_v2_diag_logf("submit #%llu rc=%d fence=%llu draws=%u dispatches=%u segs=%lu rp=%ux%u(mrt=%u,lay=%u)",
+                             (unsigned long long)subNo, commitRc, (unsigned long long)submittedFence,
+                             _diagDrawCount, _diagDispatchCount, (unsigned long)segs.count,

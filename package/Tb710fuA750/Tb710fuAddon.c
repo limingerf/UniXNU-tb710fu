@@ -3,14 +3,18 @@
  * firmware blobs. Compiled with the BSD C compile record so <libkern/zlib.h>
  * stays isolated from IOKit headers. */
 #include "Tb710fuAddon.h"
+#ifndef TB710FU_ADDON_HOST_TEST
 #include <kern/kalloc.h>
 #include <libkern/zlib.h>
 #include <mach/vm_types.h>
+#endif
 #include <string.h>
 
+#ifndef TB710FU_ADDON_HOST_TEST
 extern int native_ram_block_gpu_addon(const uint8_t **data, uint64_t *bytes) __attribute__((weak_import));
 
 #define TB710FU_ZALLOC_PREFIX 16u
+#endif
 
 static uint32_t le32(const uint8_t *p)
 {
@@ -100,6 +104,7 @@ int tb710fu_addon_find(const uint8_t *addon, uint64_t bytes, const char *path, T
     return found ? TB710FU_ADDON_OK : TB710FU_ADDON_NOT_FOUND;
 }
 
+#ifndef TB710FU_ADDON_HOST_TEST
 static voidpf zblock_alloc(voidpf opaque, uInt items, uInt size)
 {
     (void)opaque;
@@ -194,3 +199,4 @@ void tb710fu_a750_addon_free(uint8_t *data, uint64_t bytes)
         kfree_data(data, (size_t)bytes);
     }
 }
+#endif

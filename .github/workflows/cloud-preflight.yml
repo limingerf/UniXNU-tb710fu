@@ -27,5 +27,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           xcrun --sdk macosx --show-sdk-version
           python3 --version
+          python3 tools/verify/check_refs.py
+          python3 tools/verify/verify_kernel_l1.py --check-series
           df -h .
           printf 'Verified runner prerequisites for the pinned official workflow.\n' >> "$GITHUB_STEP_SUMMARY"

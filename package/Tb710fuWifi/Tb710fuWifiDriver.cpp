@@ -19,7 +19,9 @@
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <kern/task.h>
 #include <kern/thread.h>
 #include <libkern/c++/OSData.h>
@@ -46,7 +48,9 @@ extern "C" void tb710fu_wifi_net_start(void);
 extern "C" void tb710fu_wifi_net_start_mac(const uint8_t mac[6]);
 extern "C" void tb710fu_wifi_net_set_link(int up, uint64_t baud);
 extern "C" void tb710fu_wifi_net_rx(const uint8_t *eth, size_t len);
+extern "C" bool tb710fu_backlight_is_off(void);
 extern "C" void sheng_wifi_net_start(const uint8_t mac[6]);
+extern "C" void sheng_wifi_system_power(bool awake);
 extern "C" void _disable_preemption(void);
 extern "C" void _enable_preemption(void);
 extern "C" vm_offset_t tb710fu_cdc_smmu_va(void) __attribute__((weak_import));
@@ -1475,7 +1479,7 @@ errno_t controlDisconnect(kern_ctl_ref, uint32_t, void *information)
      * guards on it. Re-attach, then clear the one-shot latch so the INFO reply
      * queues a fresh scan and re-arms the retry ladder. */
     uint64_t resumed = 0;
-    const int status = nw_wifi_control_attach(&resumed);
+    const int status = nw_wifi_control_attach_scanner(&resumed);
     if (status == NW_CONTROL_OK) {
         __atomic_store_n(&gCtrlSession, resumed, __ATOMIC_RELEASE);
         gCtrlScanQueued = false;
@@ -1538,15 +1542,9 @@ int sendCtrlRequest(unsigned op)
         return NW_CONTROL_INVALID;
     }
     if (op == NW_CONTROL_SCAN) {
-        /* 1 wildcard SSID (33-byte record: len=0) + 22 standard 2.4/5 GHz channels (matching
-         * driver_sheng.c:135-138, staying well under ath12k's single-WMI-scan channel cap). */
+        /* No frequency hint: use the same filtered wiphy as the supplicant. */
         uint8_t wildcard[33] = {};
-        static const uint32_t freqs[] = {
-            2412, 2417, 2422, 2427, 2432, 2437, 2442, 2447, 2452, 2457, 2462, 2467, 2472,
-            5180, 5200, 5220, 5240, 5745, 5765, 5785, 5805, 5825
-        };
-        if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, wildcard, sizeof(wildcard)) ||
-            nw_control_put(&b, NW_CONTROL_ATTR_SCAN_FREQUENCIES, freqs, sizeof(freqs))) {
+        if (nw_control_put(&b, NW_CONTROL_ATTR_SCAN_SSIDS, wildcard, sizeof(wildcard))) {
             return NW_CONTROL_INVALID;
         }
     }
@@ -1621,6 +1619,39 @@ int controlStart(void)
     const errno_t result = ctl_register(&registration, &gControlRef);
     printf("TB710FU Wifi: kern_control register \"%s\" rc=%d\n", NW_CONTROL_NAME, (int)result);
     return result;
+}
+
+// Odd generations request standby. The generation avoids reusing an
+// acknowledgement if another sleep starts before the worker sees the wake.
+static uint32_t gSleepGeneration;
+static uint32_t gSleepAck;
+
+IOReturn wifiSleepNotice(void *, void *, natural_t message, IOService *, void *, vm_size_t)
+{
+    const bool sleep = message == kIOMessageSystemWillSleep;
+    if (!sleep && message != kIOMessageSystemWillPowerOn &&
+        message != kIOMessageSystemHasPoweredOn && message != kIOMessageSystemWillNotSleep)
+        return kIOReturnSuccess;
+
+    uint32_t previous = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
+    while ((previous & 1u) != (uint32_t)sleep) {
+        if (__atomic_compare_exchange_n(&gSleepGeneration, &previous, previous + 1u,
+                                        false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            wifiIdleWake();
+            break;
+        }
+    }
+    if (sleep) {
+        const uint32_t request = previous | 1u;
+        for (unsigned waited = 0; waited < 2000u; waited += 10u) {
+            if (__atomic_load_n(&gSleepAck, __ATOMIC_ACQUIRE) == request ||
+                __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) != request)
+                return kIOReturnSuccess;
+            IOSleep(10);
+        }
+        printf("TB710FU Wifi: standby worker timeout\n");
+    }
+    return kIOReturnSuccess;
 }
 
 int stageAth12k(uint32_t mode)
@@ -1698,10 +1729,25 @@ int stageAth12k(uint32_t mode)
     }
     gAth12kActive = true;
     native_tb710fu_wifi_stats[0] = 3;
+    if (!registerSleepWakeInterest(wifiSleepNotice, nullptr, nullptr))
+        printf("TB710FU Wifi: sleep notification registration failed\n");
 
     bool readyLogged = false;
     uint64_t nextReport = pNow() + 15000ull;
     for (;;) {
+        const uint32_t request = __atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE);
+        if (request & 1u) {
+            sheng_wifi_system_power(false);
+            printf("TB710FU Wifi: standby radio parked generation=%u\n", request);
+            __atomic_store_n(&gSleepAck, request, __ATOMIC_RELEASE);
+            while (__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) == request)
+                wifiIdleWait(100);
+            if (!(__atomic_load_n(&gSleepGeneration, __ATOMIC_ACQUIRE) & 1u)) {
+                sheng_wifi_system_power(true);
+                printf("TB710FU Wifi: standby worker resumed generation=%u\n", request);
+            }
+            continue;
+        }
         const int busy = nw_wifi_step();
         if (!readyLogged && nw_wifi_stats.stage >= 4) {
             readyLogged = true;
@@ -1716,7 +1762,7 @@ int stageAth12k(uint32_t mode)
                 sheng_wifi_net_start(st.mac);
                 native_tb710fu_wifi_stats[0] = 5;
             }
-            const int arc = nw_wifi_control_attach(&gCtrlSession);
+            const int arc = nw_wifi_control_attach_scanner(&gCtrlSession);
             const int irc = (arc == NW_CONTROL_OK) ? sendCtrlRequest(NW_CONTROL_INFO) : arc;
             printf("TB710FU Wifi: ctrl attach rc=%d sess=%llu info rc=%d\n",
                    arc, (unsigned long long)gCtrlSession, irc);
@@ -1750,6 +1796,9 @@ int stageAth12k(uint32_t mode)
              * display frame; unassociated there is nothing to receive and the
              * scan retry is measured in seconds. */
             if (idle.state >= NW_STA_AUTH) waitMs = 5;
+            if (nw_wifi_stats.stage >= 4 && tb710fu_backlight_is_off()) {
+                waitMs = (idle.state >= NW_STA_AUTH) ? 40u : 100u;
+            }
             /* Before the module reports READY (stage 4) it is still loading
              * firmware and bringing up MHI, where the module's own timeouts are
              * measured in milliseconds. Keep that phase at the old 1 ms cadence
@@ -1834,11 +1883,25 @@ extern "C" void tb710fu_wifi_cdc_command(const char *arg)
     if (!arg || !*arg || strcmp(arg, "status") == 0) {
         struct nw_wifi_status st = {};
         nw_wifi_status_get(&st);
-        printf("TB710FU Wifi: nw_stage=%u sta=%u res=%d mac=%02x:%02x:%02x:%02x:%02x:%02x ch=%u bss=%u frames=%u msi=%u\n",
-               nw_wifi_stats.stage, st.state, st.result,
-               st.mac[0], st.mac[1], st.mac[2], st.mac[3], st.mac[4], st.mac[5],
-               st.channels, nw_wifi_stats.bss_seen, nw_wifi_stats.frames, (unsigned)gMsiCount);
-        onScanDone();
+        unsigned band5 = 0;
+        for (unsigned i = 0; i < st.channels && i < NW_WIFI_MAX_CHANNELS; ++i)
+            if (st.channel_mhz[i] >= 5000 && st.channel_mhz[i] < 5925) ++band5;
+        printf("TB710FU Wifi: nw_stage=%u sta=%u res=%d ch=%u bss=%u frames=%u msi=%u freq_mhz=%u band5=%u\n",
+               nw_wifi_stats.stage, st.state, st.result, st.channels, nw_wifi_stats.bss_seen,
+               nw_wifi_stats.frames, (unsigned)gMsiCount, st.freq_mhz, band5);
+        printf("TB710FU Wifi: country=%.2s scan_seq=%u listed5=%u named5=%u skipped5=%u skip5=%u listed157=%u named157=%u\n",
+               st.alpha2, st.scan_seq, st.listed5, st.named5, st.skipped5, st.skip5, st.listed157, st.named157);
+        const auto readCounter = [](const uint32_t *p) { return __atomic_load_n(p, __ATOMIC_ACQUIRE); };
+        const auto &d = nw_wifi_stats;
+        const unsigned tables = readCounter(&d.tables), finished = readCounter(&d.finished);
+        printf("TB710FU Wifi: tables=%u high_mhz=%u has6=%u table5=%u table157=%u\n",
+               tables, readCounter(&d.high_mhz), readCounter(&d.has6), readCounter(&d.table5), readCounter(&d.table157));
+        printf("TB710FU Wifi: attempts=%u finished=%u reason=%u foreign5=%u foreign157=%u rx5=%u rx157=%u\n",
+               readCounter(&d.attempts), finished, readCounter(&d.reason), readCounter(&d.foreign5),
+               readCounter(&d.foreign157), readCounter(&d.rx5), readCounter(&d.rx157));
+        if (st.last5_stage)
+            printf("TB710FU Wifi: last5 gen=%u mhz=%u stage=%u rc=%d match=%u skip=%u\n",
+                   st.last5_gen, st.last5_mhz, st.last5_stage, st.last5_rc, st.last5_match, st.last5_skip);
         return;
     }
     if (strcmp(arg, "scan") == 0) {

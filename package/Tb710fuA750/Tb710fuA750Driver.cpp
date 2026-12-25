@@ -59,6 +59,8 @@
 #include <pexpert/pexpert.h>
 #include <string.h>
 
+extern "C" int tb710fu_aoss_qmp_send(const char *text, uint32_t timeout_ms) __attribute__((weak));
+
 extern "C" {
 extern kmod_info_t g_kernel_kmod_info;
 extern int get_preemption_level(void);
@@ -86,6 +88,20 @@ extern volatile uint32_t native_adreno_table_switches[8];
 extern volatile uint32_t native_adreno_cp_check[6];
 extern volatile uint32_t native_adreno_bo_memory[8];
 extern volatile uint32_t native_adreno_import_memory[4];
+extern volatile uint32_t native_adreno_bo_owners[24][4];
+extern volatile uint32_t native_adreno_import_owners[24][4];
+extern volatile uint32_t native_adreno_job_time[8];
+extern volatile uint64_t native_adreno_long_jobs[8][8];
+extern volatile uint32_t native_adreno_fence_wait[8];
+extern volatile uint32_t native_adreno_fence_pending[8];
+extern volatile uint32_t native_adreno_unstick[15];
+extern volatile uint32_t native_adreno_stall_kick[26];
+extern volatile uint32_t native_adreno_stall[24];
+extern volatile uint32_t native_adreno_stall_mem[59];
+extern volatile uint32_t native_adreno_stall_ring[10];
+extern volatile uint32_t native_adreno_recover_trace[4];
+extern volatile uint32_t native_adreno_stall_hang;
+extern volatile uint64_t native_adreno_submit_us[8];
 
 struct NativeAdrenoMetalDiagView {
     uint32_t opens, busy, bad, closes, reports, property_reads, foreign_opens, foreign_type;
@@ -154,7 +170,7 @@ constexpr unsigned kGpuIrqSpi       = 332u;
 constexpr uint64_t kRscDrv2Base     = 0x17a20000ull;
 constexpr unsigned kRscTcsOffset    = 0xd00u;
 constexpr uint32_t kCxProxyLevel    = 0x180u;
-constexpr size_t   kCpuPage         = 4096u;
+inline size_t cpuPageBytes() { return static_cast<size_t>(PAGE_SIZE); }
 constexpr size_t   kGpuPage         = 4096u;
 constexpr uint64_t kOutputLimit     = 1ull << 36;
 constexpr size_t   kSqePayloadBytes = TB710FU_A750_SQE_BYTES - sizeof(uint32_t);
@@ -208,16 +224,17 @@ struct DmaBuffer {
 
 IOReturn allocDmaBuffer(DmaBuffer &buf, size_t bytes, bool contiguous, bool writeCombine)
 {
-    const size_t capacity = (bytes + kCpuPage - 1u) & ~(kCpuPage - 1u);
+    const size_t cpuPage = cpuPageBytes();
+    const size_t capacity = (bytes + cpuPage - 1u) & ~(cpuPage - 1u);
     const IOOptionBits baseOpts = static_cast<IOOptionBits>(kIODirectionInOut) |
                                   static_cast<IOOptionBits>(kIOMemoryMapperNone);
     const IOOptionBits cache = writeCombine ? kIOMapWriteCombineCache : kIOMapDefaultCache;
     IOBufferMemoryDescriptor *mem = contiguous
         ? IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
               kernel_task, baseOpts | kIOMemoryPhysicallyContiguous, capacity,
-              (kOutputLimit - 1ull) & ~(kCpuPage - 1ull))
+              (kOutputLimit - 1ull) & ~(uint64_t(cpuPage) - 1ull))
         : IOBufferMemoryDescriptor::inTaskWithOptions(
-              nullptr, baseOpts | kIOMemoryPageable | cache, capacity, kCpuPage);
+              nullptr, baseOpts | kIOMemoryPageable | cache, capacity, cpuPage);
     if (!mem) return kIOReturnNoMemory;
     IOReturn kr = mem->prepare();
     if (kr != kIOReturnSuccess) {
@@ -230,19 +247,19 @@ IOReturn allocDmaBuffer(DmaBuffer &buf, size_t bytes, bool contiguous, bool writ
     IOByteCount segLen = 0;
     const uint64_t phys = contiguous ? mem->getPhysicalSegment(0, &segLen, kIOMemoryMapperNone) : 0;
     if (!cpu || (map && map->getLength() != capacity) ||
-        (reinterpret_cast<uintptr_t>(cpu) & (kCpuPage - 1u)) ||
-        (contiguous && (!phys || (phys & (kCpuPage - 1u)) || segLen < capacity || phys > kOutputLimit - capacity))) {
+        (reinterpret_cast<uintptr_t>(cpu) & (cpuPage - 1u)) ||
+        (contiguous && (!phys || (phys & (cpuPage - 1u)) || segLen < capacity || phys > kOutputLimit - capacity))) {
         OSSafeReleaseNULL(map);
         (void)mem->complete();
         mem->release();
         return kIOReturnUnsupported;
     }
     if (writeCombine) {
-        for (size_t off = 0; off < capacity; off += kCpuPage) {
+        for (size_t off = 0; off < capacity; off += cpuPage) {
             IOByteCount len = 0;
             const uint64_t pa = mem->getPhysicalSegment(off, &len, kIOMemoryMapperNone);
-            if (!pa || (pa & (kCpuPage - 1u)) || len < kCpuPage || pa > kOutputLimit - kCpuPage ||
-                NativeAdrenoMaintainPhysicalPages(pa, kCpuPage, NativeAdrenoCleanInvalidate) != kIOReturnSuccess) {
+            if (!pa || (pa & (cpuPage - 1u)) || len < cpuPage || pa > kOutputLimit - cpuPage ||
+                NativeAdrenoMaintainPhysicalPages(pa, cpuPage, NativeAdrenoCleanInvalidate) != kIOReturnSuccess) {
                 OSSafeReleaseNULL(map);
                 (void)mem->complete();
                 mem->release();
@@ -349,9 +366,13 @@ uint32_t gScmApertureSupported = 0;
 uint32_t gCoherenceStage = 0;
 uint32_t gCoherenceCounts[2][3] = {};
 uint32_t gDcvsState = 0, gDcvsPeakMHz = 0, gDcvsBusy = 0;
+uint32_t gGpuActiveOpps = 13u, gGpuSpeedBin = 0xffu;
 uint64_t gDcvsDisplayWaitMach = 0;
 int gDcvsTempDeciC = 0;
+TbPower::CpuPeerThermal gDcvsPeerThermal = {};
 uint32_t gDcvsBcl = 0;
+uint32_t gDcvsForceLevel = 0;
+uint32_t gDcvsPendingCtrl = 0; // 1=acd0, 2=bcl0
 
 struct GpuLlccSliceState {
     uint32_t stage = 0;
@@ -744,9 +765,9 @@ int stageGmuClocks()
 // ---- Stage 5: GMU SMMU CB1 (native 4 KiB CPU pages, SID 5, ACTLR=0x32b) ----
 IOReturn stageGmuDma()
 {
-    NativeAdrenoCpuState cpu4k{};
-    if (NativeAdrenoQueryCpu4K(&cpu4k) != kIOReturnSuccess) {
-        snprintf(gRepGmuDma, sizeof(gRepGmuDma), "fail not-4k tcr=%llx", (unsigned long long)cpu4k.tcr);
+    NativeAdrenoCpuState cpuPages{};
+    if (NativeAdrenoQueryCpuPages(&cpuPages) != kIOReturnSuccess) {
+        snprintf(gRepGmuDma, sizeof(gRepGmuDma), "fail cpu-pages tcr=%llx", (unsigned long long)cpuPages.tcr);
         return kIOReturnUnsupported;
     }
     // Hold GMU in reset before building SMMU bank 1.
@@ -781,7 +802,7 @@ IOReturn stageGmuDma()
     if (kr != kIOReturnSuccess) return kr;
 
     size_t maxRanges = 0;
-    for (const auto &e : kGmuExtents) maxRanges += e.bytes / kCpuPage;
+    for (const auto &e : kGmuExtents) maxRanges += e.bytes / kGpuPage;
     auto *ranges = static_cast<ArmSmmu4KRange *>(IOMallocData(maxRanges * sizeof(ArmSmmu4KRange)));
     if (!ranges) return kIOReturnNoMemory;
 
@@ -793,17 +814,17 @@ IOReturn stageGmuDma()
         const unsigned perms = ArmSmmu4KRead | ArmSmmu4KWrite |
                                (ext.executable ? (ArmSmmu4KExecute | ArmSmmu4KPrivileged) : 0u);
         const size_t first = rangeCount;
-        for (size_t off = 0; off < ext.bytes; off += kCpuPage) {
+        for (size_t off = 0; off < ext.bytes; off += kGpuPage) {
             IOByteCount seg = 0;
             const uint64_t pa = gGmuBuffers[i].memory->getPhysicalSegment(off, &seg, kIOMemoryMapperNone);
-            if (!pa || (pa & (kCpuPage - 1u)) || seg < kCpuPage || pa > kOutputLimit - kCpuPage) {
+            if (!pa || (pa & (kGpuPage - 1u)) || seg < kGpuPage || pa > kOutputLimit - kGpuPage) {
                 kr = kIOReturnUnsupported;
                 break;
             }
             if (rangeCount > first && ranges[rangeCount - 1].physical + ranges[rangeCount - 1].bytes == pa) {
-                ranges[rangeCount - 1].bytes += kCpuPage;
+                ranges[rangeCount - 1].bytes += kGpuPage;
             } else {
-                ranges[rangeCount++] = {ext.iova + off, pa, kCpuPage, perms, 0u, 2u};
+                ranges[rangeCount++] = {ext.iova + off, pa, kGpuPage, perms, 0u, 2u};
             }
         }
         leaves += ext.bytes / kGpuPage;
@@ -879,7 +900,7 @@ AdrenoHfiStatus hfiExchange(unsigned id, const uint32_t *data, size_t words,
     if (st != AdrenoHfiSuccess) return st;
     uint32_t reply[16];
     size_t replyWords = 0;
-    for (unsigned poll = 0; poll < 1000 && mach_absolute_time() < deadline; ++poll) {
+    for (unsigned poll = 0; poll < 1005 && mach_absolute_time() < deadline; ++poll) {
         uint32_t intr = 0;
         if (!hfiHealthy() || hfiCoreRead32(REG_GMU_GMU2HOST_INTR_INFO, intr))
             return AdrenoHfiWaitError;
@@ -894,7 +915,10 @@ AdrenoHfiStatus hfiExchange(unsigned id, const uint32_t *data, size_t words,
                 return st;
             }
         }
-        IOSleep(1);
+        /* GMU HFI replies typically arrive in 10-50 us; brief micro-spin avoids
+         * a 1+ ms scheduler sleep on every GPU DVFS frequency vote. */
+        if (poll < 5u) IODelay(20);
+        else IOSleep(1);
     }
     return AdrenoHfiTimeout;
 }
@@ -943,7 +967,7 @@ int stageGmuFirmwareAndHfi()
              res.ao_fault_status, res.cm3_fault_status, res.poll_reads);
     if (st != ShengGmuSuccess) return -5;
 
-    // Gen7 HFI 2.6.1 startup sequence (msg 15 versioned perf table -> BW -> CoreStart -> Start)
+    // Gen7 HFI 2.6.1 startup sequence (msg 15 versioned perf table -> BW -> ACD -> CoreStart -> Start)
     uint32_t ver = 0;
     if (!hfiHealthy() || hfiCoreRead32(REG_GMU_CM3_DTCM_START + 0xffcu, ver) || ver != 0x20060001u) {
         snprintf(gRepHfi, sizeof(gRepHfi), "fail dtcm-hfi-ver=%08x", ver);
@@ -959,20 +983,55 @@ int stageGmuFirmwareAndHfi()
     dbMap->release();
     ShengGmuVoteInputs votes{};
     votes.chip_id = SHENG_GMU_CHIP_ID;
+    // Read SM8650 QFPROM gpu_speed_bin@0x221c209b bits[6:4] (TB710FU adt-input.dts).
+    // TB710FU (SM8650Q-AB 6-core, sku_code=0x00) uses qcom,gpu-pwrlevels-3 (12 active
+    // levels, 231..903 MHz, ARC 0x034..0x180). Hardware OPP sweep verified that ARC 0x1a0
+    // levels 13/14 (950/1000 MHz) collapse the GPU clock ~40x to XO (~19.2 MHz) on this
+    // silicon even with ACD/BCL disabled, whereas level 12 (903 MHz) runs at full speed.
+    // Default to 13u (12 active OPPs up to 903 MHz); allow 15u only if explicitly forced
+    // with boot-arg gpu-speedbin=2.
+    uint32_t speedBin = 0xffu;
+    if (IOMemoryMap *qfMap = mapMmio(0x221c2000ull, 0x1000u)) {
+        const uint32_t w98 = mmioRead32(qfMap->getVirtualAddress(), 0x98u);
+        qfMap->release();
+        if (w98 != UINT32_MAX) speedBin = (w98 >> 28) & 7u;
+    }
+    gGpuSpeedBin = speedBin;
+    uint32_t speedBinEnable = 0u;
+    PE_parse_boot_argn("gpu-speedbin", &speedBinEnable, sizeof(speedBinEnable));
+    votes.max_opps = (speedBin == 0u && speedBinEnable == 2u) ? 15u : 13u;
+    uint32_t stockDvfs = 0;
+    const bool useStockDvfs = PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs)) && stockDvfs == 1u;
+    uint32_t acdEnable = 1u;
+    PE_parse_boot_argn("gpu-acd", &acdEnable, sizeof(acdEnable));
+    int acdQmpRc = -99;
+    if (useStockDvfs && acdEnable == 1u && tb710fu_aoss_qmp_send) {
+        acdQmpRc = tb710fu_aoss_qmp_send("{class: gpu, res: acd, val: 1}", 3000u);
+        if (acdQmpRc == 0) votes.enable_acd = 1u;
+    }
     const ShengGmuDbStatus dbSt = ShengGmuCommandDbInputs(dbCopy, SHENG_GMU_COMMAND_DB_BYTES, 1u, &votes);
     AdrenoHfiStartupConfig hfiCfg{};
-    const AdrenoHfiStartupStatus buildSt = (dbSt == ShengGmuDbSuccess)
+    AdrenoHfiStartupStatus buildSt = (dbSt == ShengGmuDbSuccess)
         ? ShengGmuBuildStartup(&votes, &hfiCfg) : AdrenoHfiStartupInvalid;
+    if (buildSt != AdrenoHfiStartupSuccess && votes.max_opps > 13u && dbSt == ShengGmuDbSuccess) {
+        votes.max_opps = 13u;
+        buildSt = ShengGmuBuildStartup(&votes, &hfiCfg);
+    }
     IOFreeData(dbCopy, SHENG_GMU_COMMAND_DB_BYTES);
     if (buildSt != AdrenoHfiStartupSuccess) {
-        snprintf(gRepHfi, sizeof(gRepHfi), "fail votes db=%u build=%u", dbSt, buildSt);
+        snprintf(gRepHfi, sizeof(gRepHfi), "fail votes db=%u build=%u bin=%u", dbSt, buildSt, speedBin);
         return -8;
     }
+    gGpuActiveOpps = hfiCfg.gpu_count;
 
-    uint32_t stockDvfs = 0;
-    if (!PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs)) || stockDvfs != 1u) {
+    if (!useStockDvfs) {
         hfiCfg.gpu_count = 5u; // Off + 4 conservative startup levels (231..422 MHz)
         memset(&hfiCfg.gpu[5], 0, sizeof(hfiCfg.gpu) - 5u * sizeof(hfiCfg.gpu[0]));
+        hfiCfg.acd_enable_mask = 0u;
+        hfiCfg.acd_count = 0u;
+        hfiCfg.acd_version = 0u;
+        hfiCfg.acd_stride = 0u;
+        memset(hfiCfg.acd_data, 0, sizeof(hfiCfg.acd_data));
     }
     uint32_t payload[160] = {};
     size_t n = 0;
@@ -995,9 +1054,16 @@ int stageGmuFirmwareAndHfi()
     unsigned ackMask = 0;
     AdrenoHfiStatus x = hfiExchange(15u, payload, n, hdr, err);
     if (x == AdrenoHfiSuccess) ackMask |= 1u << 1;
-    const AdrenoHfiStartupStage nextStages[] = {AdrenoHfiStageBandwidth, AdrenoHfiStageCoreStart, AdrenoHfiStageStart};
+    const AdrenoHfiStartupStage nextStages[] = {
+        AdrenoHfiStageBandwidth,
+        AdrenoHfiStageAcdEnable,
+        AdrenoHfiStageAcdTable,
+        AdrenoHfiStageCoreStart,
+        AdrenoHfiStageStart
+    };
     for (const auto stage : nextStages) {
         if (x != AdrenoHfiSuccess) break;
+        if ((stage == AdrenoHfiStageAcdEnable || stage == AdrenoHfiStageAcdTable) && !hfiCfg.acd_enable_mask) continue;
         uint32_t msgId = 0;
         if (AdrenoHfiStartupEncode(&hfiCfg, stage, &msgId, payload, 160, &n) != AdrenoHfiStartupSuccess) {
             x = AdrenoHfiInvalid;
@@ -1007,8 +1073,9 @@ int stageGmuFirmwareAndHfi()
         if (x == AdrenoHfiSuccess) ackMask |= 1u << static_cast<unsigned>(stage);
     }
     if (x == AdrenoHfiSuccess && !hfiHealthy()) x = AdrenoHfiWaitError;
-    snprintf(gRepHfi, sizeof(gRepHfi), "st=%u ack=%08x ver=%08x hdr=%08x err=%08x op=%u",
-             x, ackMask, ver, hdr, err, hfiCfg.gpu_count);
+    snprintf(gRepHfi, sizeof(gRepHfi), "st=%u ack=%08x ver=%08x hdr=%08x err=%08x op=%u bin=%u acd=%u/%04x qmp=%d",
+             x, ackMask, ver, hdr, err, hfiCfg.gpu_count, gGpuSpeedBin,
+             hfiCfg.acd_count, hfiCfg.acd_enable_mask, acdQmpRc);
     if (x != AdrenoHfiSuccess) {
         gGmuDevice.poisoned = 1u;
         gGmuDevice.hfi.poisoned = 1u;
@@ -1678,10 +1745,16 @@ void gpuInterruptHandler(void *cookie)
     }
 }
 
+static volatile uint32_t gGpuResetting = 0u;
+
 IOReturn gpuRestartHandler(void *, NativeAdrenoRing *ring, uint32_t completed)
 {
     if (ring != &gCpRing || !hfiHealthy() || __atomic_load_n(&gSmmuGlobalFault, __ATOMIC_ACQUIRE))
         return kIOReturnNotReady;
+    struct ResetGuard {
+        ResetGuard() { __atomic_store_n(&gGpuResetting, 1u, __ATOMIC_RELEASE); }
+        ~ResetGuard() { __atomic_store_n(&gGpuResetting, 0u, __ATOMIC_RELEASE); }
+    } resetGuard;
     auto &io = gGmuDevice.io;
     auto *ctx = NativeAdrenoGpuContextObject();
     uint32_t rb = 0;
@@ -1744,7 +1817,9 @@ extern "C" bool tb710fu_backlight_is_off(void);
 void dcvsWorker(void *, wait_result_t)
 {
     constexpr uint32_t kBusyMask = 0x23b0eu, kCtrSel = 0x1f841u, kCtrEn = 0x1f840u, kBusyLo = 0x1f844u;
-    constexpr unsigned kTop = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
+    constexpr unsigned kMaxTable = (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) - 1u;
+    const unsigned kTop = (gGpuActiveOpps > 1u && (gGpuActiveOpps - 1u) <= kMaxTable)
+                              ? (gGpuActiveOpps - 1u) : 12u;
     constexpr unsigned kMediumLevel = 6u; // 578 MHz
     constexpr uint64_t kDownshiftNs = 180000000ull;
     IOMemoryMap *thermal = mapMmio(kTbGpuThermalBase, 0x100);
@@ -1775,7 +1850,8 @@ void dcvsWorker(void *, wait_result_t)
     PE_parse_boot_argn("gpu-stock-dvfs", &stockDvfs, sizeof(stockDvfs));
     unsigned ceiling = 4u, level = 1u;
     uint64_t prevTime = mach_absolute_time(), quietNs = 0, lastFenceTime = 0, highRateTime = 0;
-    uint64_t downshiftNs = 0;
+    uint64_t downshiftNs = 0, tempAgeNs = 0;
+    bool tempValid = true;
     uint32_t prevSub = 0, prevRet = 0;
     (void)native_adreno_fences(&prevSub, &prevRet);
     bool cooling = false;
@@ -1786,6 +1862,10 @@ void dcvsWorker(void *, wait_result_t)
     uint64_t idleSleepMs = (stockDvfs == 1u) ? 16u : 32u;
     for (;;) {
         tb710fu_governor_wait(static_cast<uint32_t>(idleSleepMs), prevTime);
+        if (__atomic_load_n(&gGpuResetting, __ATOMIC_ACQUIRE) != 0u) {
+            prevTime = mach_absolute_time();
+            continue;
+        }
         uint32_t ticks = 0;
         if (!hfiHealthy() || hfiCoreRead32(kBusyLo, ticks)) break;
         const uint64_t now = mach_absolute_time();
@@ -1794,14 +1874,24 @@ void dcvsWorker(void *, wait_result_t)
         const uint64_t busyNs = uint64_t(uint32_t(ticks - prev)) * 625u / 12u;
         prev = ticks;
         prevTime = now;
-        const bool ok = ns && ns <= 1000000000ull && busyNs <= ns + 1000000ull &&
-                        readGpuTemperature(thermal->getVirtualAddress(), temp);
-        constexpr int kSoftTemp = 840; /* 84.0C: start smooth frequency taper */
-        constexpr int kCoolTemp = 910; /* 91.0C: thermal cool cap (4C below 95C hw trip) */
-        constexpr int kHardCoolTemp = 935; /* 93.5C: emergency 231 MHz floor */
-        constexpr int kResumeTemp = 860; /* 86.0C: exit thermal cool */
+        const int mode = tb710fu_power_mode();
+        const auto &thermalPol = TbPower::thermalPolicy(mode);
+        const int kSoftTemp = thermalPol.gpuSoftTemp;
+        const int kCoolTemp = thermalPol.gpuCoolTemp;
+        const int kHardCoolTemp = thermalPol.gpuHardCoolTemp;
+        const int kResumeTemp = thermalPol.gpuResumeTemp;
+        /* Sample all 8 TSENS registers every ~48 ms below soft taper approach, or
+         * every tick once approaching thermal taper, cutting 120/144 Hz MMIO polling ~8x. */
+        tempAgeNs += ns;
+        const bool sampled = !tempValid || cooling || temp >= (kSoftTemp - 30) || tempAgeNs >= 48000000ull;
+        if (sampled) {
+            tempValid = readGpuTemperature(thermal->getVirtualAddress(), temp);
+            tempAgeNs = 0;
+        }
+        const bool ok = ns && ns <= 2500000000ull && busyNs <= ns + 1000000ull && tempValid;
         if (!ok || temp >= kCoolTemp) cooling = true;
         else if (temp <= kResumeTemp) cooling = false;
+        gDcvsPeerThermal.update(now, sampled, ok, cooling);
 
         if (stockDvfs == 1u && !gDcvsBcl && gGraphicsLive && !cooling && ok) {
             const uint32_t cmd[3] = {11u, 1u, 1u};
@@ -1837,31 +1927,31 @@ void dcvsWorker(void *, wait_result_t)
             absolutetime_to_nanoseconds(now - lastTouch, &touchAgeNs);
         }
         const bool screenOn = !tb710fu_backlight_is_off();
-        const int mode = tb710fu_power_mode();
         const auto &policy = TbPower::policies[mode];
         const bool saver = mode == TbPower::Saver;
-        const bool touchBoost = screenOn && touchAgeNs <= (saver ? 100000000ull : 200000000ull);
+        const bool extended = (stockDvfs == 1u && ceiling == kTop);
+        const auto timing = TbPower::gpuTiming(mode, screenOn, extended, cooling);
+        const bool touchBoost = screenOn && touchAgeNs <= timing.touchNs;
         uint64_t displayWaitAgeNs = 1000000000ull;
         const uint64_t lastDispWait = __atomic_load_n(&gDcvsDisplayWaitMach, __ATOMIC_RELAXED);
         if (lastDispWait && now >= lastDispWait) {
             absolutetime_to_nanoseconds(now - lastDispWait, &displayWaitAgeNs);
         }
-        const bool dispBoost = screenOn && (displayWaitAgeNs <= 120000000ull ||
-                                             highRateAgeNs <= (saver ? 80000000ull : 160000000ull));
+        const bool dispBoost = screenOn && (displayWaitAgeNs <= timing.displayWaitNs ||
+                                             highRateAgeNs <= timing.highRateNs);
         const uint64_t busy = ok ? (busyNs < ns ? busyNs : ns) : 0u;
         const unsigned pct = ok ? static_cast<unsigned>((busy * 100u) / ns) : 0u;
         __atomic_store_n(&gDcvsBusy, pct, __ATOMIC_RELAXED);
 
         // UI floors only apply with a lit panel and a successful BCL handshake.
         // Background compute still scales on real GPU busy time.
-        const bool extended = (stockDvfs == 1u && ceiling == kTop);
         const unsigned uiFloor = (extended && ok && (dispBoost || touchBoost))
                                      ? policy.gpuFloor
-                                     : ((screenOn && extended && ok && fenceAgeNs <= 150000000ull) ? 4u : 1u);
+                                     : ((screenOn && extended && ok && fenceAgeNs <= timing.fenceNs) ? 4u : timing.idleFloor);
         idleSleepMs = (extended && (dispBoost || touchBoost) && !cooling)
                           ? 6u
-                          : ((level == 1u && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= 400000000ull)
-                                 ? (screenOn && extended ? policy.idleGpuMs : 40u)
+                          : ((level <= timing.idleFloor && !cooling && !touchBoost && !dispBoost && pct < 3u && fenceAgeNs >= timing.idlePollNs)
+                                 ? (!screenOn ? 1000u : (extended ? policy.idleGpuMs : 40u))
                                  : ((stockDvfs == 1u) ? 16u : 32u));
         const unsigned activeFloor = (pct >= 35u && kMediumLevel > uiFloor) ? kMediumLevel : uiFloor;
         // Downshift only when the next OPP should stay below the 55% ramp-up
@@ -1869,12 +1959,17 @@ void dcvsWorker(void *, wait_result_t)
         const bool canDownshift = !cooling && (pct >= 20u || touchBoost || dispBoost) && pct < 55u &&
             level > activeFloor && busy * kTbGpuMHz[level] * 100u <= ns * kTbGpuMHz[level - 1u] * 50u;
         downshiftNs = canDownshift ? downshiftNs + ns : 0u;
+        const uint64_t downHoldNs = (mode == TbPower::Performance) ? 300000000ull : kDownshiftNs;
         unsigned target = level;
         if (cooling) {
             if (!ok || temp >= kHardCoolTemp) target = 1u;
-            else target = (level > 4u) ? 4u : level;
+            else target = (level > thermalPol.gpuCoolCap) ? thermalPol.gpuCoolCap : level;
             quietNs = 0;
-        } else if (pct >= 75u) {
+        } else if (pct >= 90u) {
+            const unsigned step = (mode == TbPower::Performance) ? ceiling : (level + 3u);
+            target = (step <= ceiling) ? step : ceiling;
+            quietNs = 0;
+        } else if (pct >= 72u) {
             target = (level + 2u <= ceiling) ? level + 2u : ceiling;
             quietNs = 0;
         } else if (pct >= 55u) {
@@ -1883,19 +1978,19 @@ void dcvsWorker(void *, wait_result_t)
         } else if (pct >= 20u || touchBoost || dispBoost) {
             if (pct >= 35u && level < kMediumLevel && level < ceiling) target = level + 1u;
             else if (level < uiFloor) target = uiFloor;
-            else if (downshiftNs >= kDownshiftNs) target = level - 1u;
+            else if (downshiftNs >= downHoldNs) target = level - 1u;
             quietNs = 0;
         } else if (pct >= 5u) {
             quietNs += ns;
-            if (quietNs >= 120000000ull) {
-                const unsigned floorLvl = (fenceAgeNs <= 150000000ull) ? uiFloor : 1u;
+            if (quietNs >= timing.downshiftNs) {
+                const unsigned floorLvl = (fenceAgeNs <= timing.fenceNs) ? uiFloor : timing.idleFloor;
                 target = (level > floorLvl) ? level - 1u : floorLvl;
                 quietNs = 0;
             }
         } else {
             quietNs += ns;
-            if (quietNs >= 180000000ull) {
-                target = 1u;
+            if (!screenOn || quietNs >= timing.idleNs) {
+                target = timing.idleFloor;
                 quietNs = 0;
             }
         }
@@ -1906,8 +2001,23 @@ void dcvsWorker(void *, wait_result_t)
         if (!cooling && extended && ok && temp > kSoftTemp) {
             const unsigned span = static_cast<unsigned>(kCoolTemp - kSoftTemp);
             const unsigned headroom = (temp < kCoolTemp) ? static_cast<unsigned>(kCoolTemp - temp) : 0u;
-            const unsigned limit = 6u + (ceiling - 6u) * headroom / span; /* floor 578 MHz */
+            const unsigned floorLvl = thermalPol.gpuSoftFloor;
+            const unsigned limit = floorLvl + (ceiling - floorLvl) * headroom / span;
             if (target > limit) target = limit;
+        }
+        const uint32_t pendCtrl = __atomic_exchange_n(&gDcvsPendingCtrl, 0u, __ATOMIC_ACQ_REL);
+        if (pendCtrl == 1u || pendCtrl == 2u) {
+            const uint32_t feat = (pendCtrl == 1u) ? 12u : 11u;
+            const uint32_t cmd[3] = {feat, 0u, 0u};
+            uint32_t hdr = 0, err = 0;
+            const auto r = hfiExchange(11u, cmd, 3u, hdr, err);
+            printf("TB710FU A750: hfi_ctrl feat=%u en=0 rc=%u hdr=%08x err=%08x\n", feat, r, hdr, err);
+            if (pendCtrl == 2u && r == AdrenoHfiSuccess && !err) gDcvsBcl = 3u;
+        }
+        const uint32_t forced = __atomic_load_n(&gDcvsForceLevel, __ATOMIC_RELAXED);
+        if (forced >= 1u && forced <= kTop) {
+            target = forced;
+            idleSleepMs = 16u;
         }
         if (target != level) {
             if (!sendDcvsVote(target)) { native_gpu_dcvs[3] = native_gpu_dcvs[3] + 1u; break; }
@@ -1915,6 +2025,7 @@ void dcvsWorker(void *, wait_result_t)
             downshiftNs = 0;
         }
     }
+    gDcvsPeerThermal.update(0, false, false, true);
     if (hfiHealthy() && level > 1u) (void)sendDcvsVote(1u);
     native_gpu_dcvs[0] = 0u;
     __atomic_store_n(&gDcvsState, 4u, __ATOMIC_RELAXED);
@@ -1955,7 +2066,8 @@ IOReturn stagePublishGraphics()
     IOService *accel = native_adreno_accelerator_allocate();
     if (!accel || !accel->init() ||
         !accel->setProperty("MetalPluginName", "NativeAdrenoMetal") ||
-        !accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice")) {
+        !accel->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice") ||
+        !accel->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer")) {
         OSSafeReleaseNULL(accel);
         return kIOReturnNoResources;
     }
@@ -2149,6 +2261,11 @@ extern "C" int tb710fu_a750_temp_deci_c(void)
     return __atomic_load_n(&gDcvsTempDeciC, __ATOMIC_RELAXED);
 }
 
+extern "C" bool tb710fu_a750_cpu_peer_ready(uint64_t now, uint64_t maxAge)
+{
+    return gDcvsPeerThermal.ready(now, maxAge);
+}
+
 extern "C" void tb710fu_a750_report(void)
 {
     uint32_t sub = 0, ret = 0, closed = 0;
@@ -2174,10 +2291,140 @@ extern "C" void tb710fu_a750_report(void)
            native_adreno_metal_diag.opener[0], native_adreno_metal_diag.opener[1], native_adreno_metal_diag.opener[2],
            native_adreno_metal_diag.starter[0], native_adreno_metal_diag.starter[1], native_adreno_metal_diag.starter[2],
            native_adreno_metal_diag.name_reader, native_adreno_metal_diag.report);
+    uint32_t boTop[6][3] = {};
+    uint32_t impTop[6][3] = {};
+    for (unsigned r = 0; r < 24u; ++r) {
+        const uint32_t bpid = native_adreno_bo_owners[r][0];
+        const uint32_t bkib = native_adreno_bo_owners[r][1];
+        const uint32_t bcnt = native_adreno_bo_owners[r][2];
+        if (bpid && bcnt && bkib > boTop[5][1]) {
+            unsigned pos = 5u;
+            while (pos > 0u && bkib > boTop[pos - 1u][1]) {
+                boTop[pos][0] = boTop[pos - 1u][0];
+                boTop[pos][1] = boTop[pos - 1u][1];
+                boTop[pos][2] = boTop[pos - 1u][2];
+                --pos;
+            }
+            boTop[pos][0] = bpid; boTop[pos][1] = bkib; boTop[pos][2] = bcnt;
+        }
+        const uint32_t ipid = native_adreno_import_owners[r][0];
+        const uint32_t ikib = native_adreno_import_owners[r][1];
+        const uint32_t icnt = native_adreno_import_owners[r][2];
+        if (ipid && icnt && ikib > impTop[5][1]) {
+            unsigned pos = 5u;
+            while (pos > 0u && ikib > impTop[pos - 1u][1]) {
+                impTop[pos][0] = impTop[pos - 1u][0];
+                impTop[pos][1] = impTop[pos - 1u][1];
+                impTop[pos][2] = impTop[pos - 1u][2];
+                --pos;
+            }
+            impTop[pos][0] = ipid; impTop[pos][1] = ikib; impTop[pos][2] = icnt;
+        }
+    }
+    for (unsigned i = 0; i < 6u; ++i) {
+        if (!boTop[i][0] && !impTop[i][0]) break;
+        printf("TB710FU A750: mem[%u] bo_pid=%u(%uKiB/%u) imp_pid=%u(%uKiB/%u)\n",
+               i, boTop[i][0], boTop[i][1], boTop[i][2],
+               impTop[i][0], impTop[i][1], impTop[i][2]);
+    }
     printf("TB710FU A750: llcc gfx=%u(v=%08x b=%u r=%04x/%08x) htw=%u dcvs state=%u lvl=%u mhz=%u peak=%u busy=%u%% temp=%d.%dC bcl=%u\n",
            gLlccGfx.stage, gLlccGfx.version, gLlccGfx.banks, gLlccGfx.route[0], gLlccGfx.route[1], gLlccHtw.stage,
            gDcvsState, native_gpu_dcvs[1],
            native_gpu_dcvs[1] < (sizeof(kTbGpuMHz) / sizeof(kTbGpuMHz[0])) ? kTbGpuMHz[native_gpu_dcvs[1]] : 0u,
            gDcvsPeakMHz, gDcvsBusy, gDcvsTempDeciC / 10,
            gDcvsTempDeciC >= 0 ? (gDcvsTempDeciC % 10) : ((-gDcvsTempDeciC) % 10), gDcvsBcl);
+    printf("TB710FU A750: job_time n=%u st=%u >8=%u >16=%u >33=%u >100=%u max_us=%u slow=%u\n",
+           native_adreno_job_time[0], native_adreno_job_time[1], native_adreno_job_time[2],
+           native_adreno_job_time[3], native_adreno_job_time[4], native_adreno_job_time[5],
+           native_adreno_job_time[6], native_adreno_job_time[7]);
+    printf("TB710FU A750: fwait calls=%u to=%u last=%u/%u pend=[%u,%u,%u,%u,%u,%u,%u,%u]\n",
+           native_adreno_fence_wait[0], native_adreno_fence_wait[1],
+           native_adreno_fence_wait[2], native_adreno_fence_wait[3],
+           native_adreno_fence_pending[0], native_adreno_fence_pending[1],
+           native_adreno_fence_pending[2], native_adreno_fence_pending[3],
+           native_adreno_fence_pending[4], native_adreno_fence_pending[5],
+           native_adreno_fence_pending[6], native_adreno_fence_pending[7]);
+    printf("TB710FU A750: unstick att=%u f=%u drain=%u ch=%u ah=%u rec=%u/%u/%u maxto=%u hang=%u\n",
+           native_adreno_unstick[0], native_adreno_unstick[1], native_adreno_unstick[4],
+           native_adreno_unstick[5], native_adreno_unstick[6],
+           native_adreno_unstick[9], native_adreno_unstick[10], native_adreno_unstick[11],
+           native_adreno_unstick[12], native_adreno_stall_hang);
+    printf("TB710FU A750: kick n=%u f=%u pend=%u moved=%x after=%u pid=%u ibs=%u bytes=%u cp=[%08x,%08x,%08x,%08x,%08x,%08x]\n",
+           native_adreno_stall_kick[25], native_adreno_stall_kick[0], native_adreno_stall_kick[1],
+           native_adreno_stall_kick[20], native_adreno_stall_kick[21], native_adreno_stall_kick[22],
+           native_adreno_stall_kick[23] & 0xffffu, native_adreno_stall_kick[24],
+           native_adreno_stall_kick[8], native_adreno_stall_kick[9], native_adreno_stall_kick[10],
+           native_adreno_stall_kick[11], native_adreno_stall_kick[12], native_adreno_stall_kick[13]);
+    printf("TB710FU A750: submit_us n=%llu val=%llu wc=%llu cache=%llu ring=%llu tot=%llu\n",
+           (unsigned long long)native_adreno_submit_us[0], (unsigned long long)native_adreno_submit_us[1],
+           (unsigned long long)native_adreno_submit_us[2], (unsigned long long)native_adreno_submit_us[3],
+           (unsigned long long)native_adreno_submit_us[5], (unsigned long long)native_adreno_submit_us[6]);
+    printf("TB710FU A750: stall f=%u to=%u rbbm=%08x/%08x/%08x/%08x int=%08x cp=%08x/%08x/%08x rp=%x wp=%x\n",
+           native_adreno_stall[0], native_adreno_stall[1],
+           native_adreno_stall[2], native_adreno_stall[3], native_adreno_stall[4], native_adreno_stall[5],
+           native_adreno_stall[6], native_adreno_stall[7], native_adreno_stall[8], native_adreno_stall[9],
+           native_adreno_stall[10], native_adreno_stall[11]);
+    printf("TB710FU A750: stall_ib ib1=%08x_%08x rem=%x ib2=%08x_%08x rem=%x bv=%08x,%08x,%08x,%08x,%08x,%08x\n",
+           native_adreno_stall[13], native_adreno_stall[12], native_adreno_stall[14],
+           native_adreno_stall[16], native_adreno_stall[15], native_adreno_stall[17],
+           native_adreno_stall[18], native_adreno_stall[19], native_adreno_stall[20],
+           native_adreno_stall[21], native_adreno_stall[22], native_adreno_stall[23]);
+    printf("TB710FU A750: stall_ring next=%u wait=%u r=%u ld=%u fl=%u u=%u/%u job=%08x age=%u pend=%u rec=[%u,%x,%u,%u]\n",
+           native_adreno_stall_ring[0], native_adreno_stall_ring[1], native_adreno_stall_ring[2],
+           native_adreno_stall_ring[3], native_adreno_stall_ring[4], native_adreno_stall_ring[5],
+           native_adreno_stall_ring[6], native_adreno_stall_ring[7], native_adreno_stall_ring[8],
+           native_adreno_stall_ring[9],
+           native_adreno_recover_trace[0], native_adreno_recover_trace[1],
+           native_adreno_recover_trace[2], native_adreno_recover_trace[3]);
+    printf("TB710FU A750: stall_mem flt=%08x/%08x/%08x/%08x hdr=%08x h=%u/%u/%u\n",
+           native_adreno_stall_mem[0], native_adreno_stall_mem[1],
+           native_adreno_stall_mem[2], native_adreno_stall_mem[3],
+           native_adreno_stall_mem[4],
+           native_adreno_stall_mem[56], native_adreno_stall_mem[57], native_adreno_stall_mem[58]);
+    printf("TB710FU A750: stall_pm4a %08x %08x %08x %08x %08x %08x %08x %08x\n",
+           native_adreno_stall_mem[5], native_adreno_stall_mem[6], native_adreno_stall_mem[7], native_adreno_stall_mem[8],
+           native_adreno_stall_mem[9], native_adreno_stall_mem[10], native_adreno_stall_mem[11], native_adreno_stall_mem[12]);
+    printf("TB710FU A750: stall_pm4b %08x %08x %08x %08x %08x %08x %08x %08x\n",
+           native_adreno_stall_mem[13], native_adreno_stall_mem[14], native_adreno_stall_mem[15], native_adreno_stall_mem[16],
+           native_adreno_stall_mem[17], native_adreno_stall_mem[18], native_adreno_stall_mem[19], native_adreno_stall_mem[20]);
+    for (unsigned i = 0; i < 8u; ++i) {
+        const uint64_t m = native_adreno_long_jobs[i][0];
+        const uint64_t us = native_adreno_long_jobs[i][1];
+        if (!us) continue;
+        printf("TB710FU A750: long[%u] f=%u us=%llu bytes=%llu pid=%u ibs=%u src=%u tot=%llu\n",
+               i, (unsigned)(m & 0xffffffffu), (unsigned long long)us,
+               (unsigned long long)native_adreno_long_jobs[i][2],
+               (unsigned)(native_adreno_long_jobs[i][3] & 0xffffffffu),
+               (unsigned)((m >> 32) & 0xffu), (unsigned)((m >> 52) & 0xfu),
+               (unsigned long long)native_adreno_long_jobs[i][6]);
+    }
+}
+
+extern "C" void tb710fu_a750_cmd(const char *arg)
+{
+    if (!arg || !arg[0]) {
+        tb710fu_a750_report();
+        return;
+    }
+    if (strcmp(arg, "acd0") == 0) {
+        __atomic_store_n(&gDcvsPendingCtrl, 1u, __ATOMIC_RELEASE);
+        printf("TB710FU A750: queued acd0\n");
+        return;
+    }
+    if (strcmp(arg, "bcl0") == 0) {
+        __atomic_store_n(&gDcvsPendingCtrl, 2u, __ATOMIC_RELEASE);
+        printf("TB710FU A750: queued bcl0\n");
+        return;
+    }
+    if (arg[0] >= '0' && arg[0] <= '9') {
+        uint32_t lvl = 0u;
+        for (const char *p = arg; *p >= '0' && *p <= '9'; ++p) {
+            lvl = lvl * 10u + static_cast<uint32_t>(*p - '0');
+            if (lvl > 32u) lvl = 32u;
+        }
+        __atomic_store_n(&gDcvsForceLevel, lvl, __ATOMIC_RELEASE);
+        printf("TB710FU A750: force_opp=%u (active_opps=%u)\n", lvl, gGpuActiveOpps);
+        return;
+    }
+    tb710fu_a750_report();
 }

@@ -1,10 +1,35 @@
 # WCN7850 Wi-Fi on TB710FU (SM8650Q-AB, macOS 27.3)
 
-`package/Tb710fuWifi` brings up the board's Qualcomm WCN7850 (PCI vendor/device `0x17cb:0x1107`) as a staged driver,
-default off. This document records the exact hardware facts, what each stage really does, where the firmware comes
-from, and the small surface the final merge has to touch. It is deliberately honest about the boundary: stages 1 and 2
-are implemented end to end; stages 3-5 exist as scaffolding plus a dormant `IOEthernetController`, not as a working
-association/data path.
+## PL230 integration
+
+The PL227 Wi-Fi and Bluetooth changes through 09adb4c are integrated
+with the video driver build at d6814b2. The internal supplicant crypto
+backend could not link the SAE/OWE EC operations. On the tablet run
+`python3 drivers/Ath12kWifi/tools/build-supplicant.py --target macos`
+after provisioning the locked Ath12k dependencies. The builder checks
+the OpenSSL 3.5.10 source digest and builds a static arm64e libcrypto.
+The resulting launch daemon links only libSystem on the test device.
+The host test uses the host OpenSSL development files.
+
+A kernel-only update leaves the previous daemon installed. Verify the
+4 KiB signature pages on the actual binary, replace only
+`bin/unixnu-wpa_supplicant` in the existing NGPUADD2 payload, and include
+its CodeDirectory hash in the owner trust module. Use the pinned UniXNU
+addon and trust tools. Check every retained entry and the complete signed
+pair before flashing. After boot, compare the SHA-256 of
+`/private/var/ngpu/bin/unixnu-wpa_supplicant` with the build product.
+
+The tablet rejoined its saved network before desktop login on two boots.
+SSH recovered and an HTTPS check returned 200 over en0. Seven offline
+supplicant scenarios passed, including mixed WPA/RSN with CCMP unicast
+and a TKIP group rekey. SAE, OWE and WPA1 still require tests with
+matching physical access points. The Bluetooth controller powered on
+and the Aqua reconnect agent stayed running. Peripheral reconnection
+was tested in the host model only.
+
+## Original board bring-up notes
+
+The stage descriptions below document the earlier WCN7850 bring-up.
 
 ## Hardware facts and their provenance
 

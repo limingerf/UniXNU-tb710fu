@@ -1,0 +1,21 @@
+Subject: [TB710FU tests] Match NativeMetal's 15 us wait-spin default
+
+Origin-Commit: 95d7462c307174d6a43a98ea192bc85fbfc543ad
+Upstream-Ref: UniXNU/NativeMetal@82c2454f2289ec37954a408a5d9f8cbb690046c2
+
+--- a/rust/native-metal-v2-ffi/src/lib.rs
++++ b/rust/native-metal-v2-ffi/src/lib.rs
+@@ -20133,11 +20133,11 @@
+     fn wait_spin_budget_timeout_and_status_page_guards() {
+         use backend_xnu_adreno::abi::status_page::{FLAG_IRQ_RETIRE, FLAG_POISONED};
+
+-        assert_eq!(parse_wait_spin_budget_ns(None), 45_000);
++        assert_eq!(parse_wait_spin_budget_ns(None), 15_000);
+         assert_eq!(parse_wait_spin_budget_ns(Some("0")), 0);
+         assert_eq!(parse_wait_spin_budget_ns(Some(" 120 ")), 120_000);
+         assert_eq!(parse_wait_spin_budget_ns(Some("9999")), 500_000);
+-        assert_eq!(parse_wait_spin_budget_ns(Some("not-a-number")), 45_000);
++        assert_eq!(parse_wait_spin_budget_ns(Some("not-a-number")), 15_000);
+
+         assert_eq!(remaining_timeout_after_spin(100_000, 45_000), 55_000);
+         assert_eq!(remaining_timeout_after_spin(30_000, 50_000), 1);

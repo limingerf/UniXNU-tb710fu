@@ -33,6 +33,7 @@ extern "C" void tb710fu_iris33_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_audio_meta_init(void) __asm__("__GLOBAL__sub_I_Tb710fuAudioService.cpp") __attribute__((weak_import));
 extern "C" void tb710fu_audio_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_cpufreq_start(void) __attribute__((weak_import));
+extern "C" void tb710fu_watchdog_start(void) __attribute__((weak_import));
 extern "C" void tb710fu_ethernet_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_wifi_probe(void) __attribute__((weak_import));
 extern "C" void tb710fu_bluetooth_probe(void) __attribute__((weak_import));
@@ -260,6 +261,12 @@ extern "C" void native_tb710fu_services_start(void)
 
     installBoardHaltRestart();
 
+    /* SM8650 4-domain CPU EPSS + L3 DVFS: lift A720-high / X4 out of the 480/499 MHz
+     * boot floor as early as possible (idempotent if already started in tb710fu_cdc_start). */
+    if (tb710fu_cpufreq_start) {
+        tb710fu_cpufreq_start();
+    }
+
     /* Load IOCryptoAcceleratorFamily first so IOAESAccelerator metaclass is live. */
     OSReturn aesLoad = OSKextLoadKextWithIdentifier("com.apple.iokit.IOCryptoAcceleratorFamily");
     const OSSymbol *aesName = OSSymbol::withCString("IOAESAccelerator");
@@ -328,7 +335,10 @@ extern "C" void native_tb710fu_services_start(void)
         if (step == nullptr) {
             aks->setProperty("NativeSandboxGrantProcess",
                              "contextstored,ContextStoreAgen,linkd,securityd,trustd,airportd,"
-                             "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen");
+                             "bluetoothd,wifip2pd,audiomxd,pboard,LockScreen,gamecontrollerd,"
+                             "appstored,storeaccountd,storedownloadd,akd,accountsd,amsaccountsd,"
+                             "amsengagementd,commerce,nsurlsessiond,App Store,cloudd,fairplayd,"
+                             "installd,secd");
         }
         printf("TB710FU Services: AppleKeyStore %s\n", step ? step : "started");
     } else {
@@ -345,12 +355,6 @@ extern "C" void native_tb710fu_services_start(void)
         } else {
             printf("TB710FU Services: SoftwareAES alloc failed\n");
         }
-    }
-
-    /* SM8650 4-domain CPU EPSS + L3 DVFS: lifts A720-high (cpu1/cpu2) out of the
-     * 499 MHz boot floor and scales dynamically with load and GPU frame activity. */
-    if (tb710fu_cpufreq_start) {
-        tb710fu_cpufreq_start();
     }
 
     /* Ethernet (en0): macOS IOTimeSyncFamily derives the TimeSync clock ID from an
@@ -447,6 +451,12 @@ extern "C" void native_tb710fu_services_start(void)
      * CamSS + pure-kernel Virtual UVC 1.1 matched natively by UVCAssistant. */
     if (tb710fu_camera_start) {
         tb710fu_camera_start();
+    }
+
+    /* Publish IOWatchdog nub so /usr/libexec/watchdogd connects cleanly
+     * instead of trapping on brk #1. Disable with tb710fu-watchdog=0. */
+    if (tb710fu_watchdog_start) {
+        tb710fu_watchdog_start();
     }
 
     /* Display bring-up used to run here unconditionally, about 1.5 s before the

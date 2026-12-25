@@ -268,6 +268,13 @@ extern "C" void native_legacy_power_transition(bool);
 extern "C" IOReturn native_legacy_relbufinfo_notify_dispatch(void *,uint32_t,uint64_t,uint64_t);
 extern "C" bool native_legacy_pages_uncached(const uint64_t *,unsigned);
 extern "C" void native_legacy_clean_direct_descriptor(class IOMemoryDescriptor *,uint64_t,uint64_t);
+extern "C" void tb710fu_dpu_ubwc_init(void);
+extern "C" void tb710fu_dpu_ubwc_note_slot(unsigned,uint64_t);
+extern "C" bool tb710fu_dpu_ubwc_get_slot(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
+extern "C" bool tb710fu_dpu_ubwc_get_slot_any(unsigned,uint32_t *,uint32_t *,uint32_t *,uint32_t *,uint64_t *,uint64_t *,uint64_t *);
+extern "C" void tb710fu_dpu_ubwc_try_mark_written(unsigned,uint64_t,uint32_t,uint32_t,uint32_t);
+extern "C" uint32_t tb710fu_dpu_ubwc_static_ctrl(void);
+extern "C" void tb710fu_dpu_ubwc_note_flip(bool,uint32_t);
 struct NativeAdrenoSurfaceFenceInfo {{uint32_t global_submitted,global_retired,ring_done[2],surf_target[2],recovery_epoch,detail_state,flags;}};
 extern "C" bool native_adreno_surface_fence(uint64_t,uint64_t,uint64_t,NativeAdrenoSurfaceFenceInfo *) __attribute__((weak_import));
 extern "C" void native_adreno_register_display_wake(void (*)(void *),void *) __attribute__((weak_import));
@@ -389,7 +396,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
                   '    int applyStateRequest(OriginalLegacyStateRequest *request,bool powered) override {\n'
                   '        const int rc=native_legacy_parent_apply_state_request(this,request,powered);\n'
                   '        if(request)native_legacy_api_power_observed(request->skipPowered,request->powered,rc);\n'
-                  '        if(rc==0 && request && !request->skipPowered)native_legacy_power_transition(request->powered!=0);\n'
+                  '        if(rc==0 && request && !request->skipPowered) {\n'
+                  '            if(!request->powered)tbResetInflightSwaps();\n'
+                  '            native_legacy_power_transition(request->powered!=0);\n'
+                  '        }\n'
                   '        return rc;\n'
                   '    }\n'
                   '    void create_default_fb_surface() override {native_legacy_parent_create_default_surface(this);}\n')
@@ -406,12 +416,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
     text = text.replace(anchor, """    bool nativeBrightness=false;
     IOReturn swap_submit(IOMFBSwapRec *record,IOUserClient *client,uint32_t *result) override {
         uint64_t nits=0;
+        bool hasBrightness=false;
         if(nativeBrightness && record) {
             auto bytes=reinterpret_cast<const uint8_t *>(record);
-            if(bytes[kSwapBrightnessFlag]&1)memcpy(&nits,bytes+kSwapBrightnessNits,sizeof(nits));
+            if(bytes[kSwapBrightnessFlag]&1){
+                memcpy(&nits,bytes+kSwapBrightnessNits,sizeof(nits));
+                hasBrightness=true;
+            }
         }
         IOReturn status=native_legacy_parent_swap_submit(this,record,client,result);
-        if(status==kIOReturnSuccess && nits)tb710fu_backlight_submit_native(nits);
+        if(status==kIOReturnSuccess && hasBrightness)tb710fu_backlight_submit_native(nits);
         return status;
     }
 """ + anchor, 1)
@@ -444,6 +458,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        // same range twice and reset a display the base had already brought up.\n'
          '        IOLog("TB710FU GopDisplay: startDisplay 3/4 before startHardware\\n");\n'
          '        if(!bootMapping && !startHardware()){IOLog("TB710FU GopDisplay: startHardware failed\\n");return false;}\n'
+         '        if(primary)native_legacy_set_refresh_properties(this);\n'
          '        IOLog("TB710FU GopDisplay: startDisplay 4/4 after startHardware\\n");\n'
          '        IOLog("TB710FU GopDisplay: startHardware ok boot=%p primary=%u\\n",(void*)bootMapping,primary?1u:0u);\n'),
         ('        PE_Video video={};IOService *provider=getProvider();\n'
@@ -532,7 +547,15 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
          '        native_legacy_pm_observed(4,status,ordinal);return status;\n',
          '        IOReturn status=native_legacy_parent_set_power_state(this,ordinal,device);\n'
-         '        if(status==kIOReturnSuccess)native_legacy_power_transition(ordinal!=0);\n'
+         '        if(status==kIOReturnSuccess) {\n'
+         '            if(!ordinal) {\n'
+         '                if(IOWorkLoop *wl=getWorkLoop()) {\n'
+         '                    if(wl->inGate())tbResetInflightSwaps();\n'
+         '                    else (void)wl->runAction(&NativeLegacyDisplay::tbResetSwapsAction,this);\n'
+         '                }\n'
+         '            }\n'
+         '            native_legacy_power_transition(ordinal!=0);\n'
+         '        }\n'
          '        native_legacy_pm_observed(4,status,ordinal);return status;\n'),
         ('    IOReturn setDigitalOutMode(uint32_t colorID,uint32_t timingID) override {\n'
          '        if(colorID!=kDisplayColorID || timingID!=kDisplayTimingID)return kIOReturnBadArgument;\n'
@@ -814,7 +837,20 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         ('    uint64_t vsyncInterval=0,vsyncNext=0;\n',
          '    uint64_t vsyncInterval=0,vsyncNext=0,lastVsync=0;\n'
          '    uint32_t tbTargetHz=0;\n'
-         '    uint8_t tbVsyncDiv=0;\n'),
+         '    uint8_t tbVsyncDiv=0;\n'
+         '    uint32_t refreshPublishedHz=0;\n'),
+        ('    void vsyncTick() {\n'
+         '        vsyncArmed=false;\n',
+         '    void syncRefreshProperties(unsigned measured) {\n'
+         '        if(!measured || measured>240u || measured==refreshPublishedHz)return;\n'
+         '        tbTargetHz=measured;\n'
+         '        const uint32_t timing=(measured==60u)?(kDisplayTimingID+1u):((measured==144u)?(kDisplayTimingID+2u):kDisplayTimingID);\n'
+         '        setProperty("DPTimingModeId",timing,32);\n'
+         '        if(primary)native_legacy_set_refresh_properties(this);\n'
+         '        refreshPublishedHz=measured;\n'
+         '    }\n'
+         '    void vsyncTick() {\n'
+         '        vsyncArmed=false;\n'),
         ('        unsigned hz=native_legacy_refresh_hz();\n'
          '        if(hz<=60 || hz>240)return true;\n'
          '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
@@ -823,9 +859,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        words[0]=interval;words[1]=machTime;\n'
          '        if(fixed || locked==1){words[2]=interval;words[3]=machTime;}\n'
          '        native_legacy_vsync_observed(5,hz);\n',
-         '        unsigned hz=native_legacy_refresh_hz();\n'
-         '        const unsigned effHz=(tbTargetHz==60u)?60u:((tbTargetHz==144u)?144u:((tbTargetHz==120u)?120u:hz));\n'
-         '        if(effHz<60 || effHz>240 || (effHz==60u && tbTargetHz!=60u))return true;\n'
+         '        unsigned hz=tbTargetHz;\n'
+         '        if(!hz)hz=native_legacy_scanout_hz();\n'
+         '        if(!hz)hz=native_legacy_refresh_hz();\n'
+         '        const unsigned effHz=(hz<60u || hz>240u)?native_legacy_refresh_hz():hz;\n'
+         '        if(effHz<60 || effHz>240)return true;\n'
          '        unsigned locked=0;PE_parse_boot_argn("vsync-fixed",&locked,sizeof(locked));\n'
          '        const uint64_t interval=(1ull<<32)/effHz;\n'
          '        uint64_t machTime=0;nanoseconds_to_absolutetime(interval*1000000000ull>>32,&machTime);\n'
@@ -843,6 +881,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
         vsyncArmed=true;vsyncTimer->wakeAtTime(vsyncNext);
 """,
          """        const unsigned measured=native_legacy_vblank_hz();
+         syncRefreshProperties(measured);
         if(measured && measured!=vsyncHz) {
             nanoseconds_to_absolutetime(1000000000ull/measured,&vsyncInterval);
             vsyncHz=measured;
@@ -1238,10 +1277,16 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    uint32_t tbFlipFrame[2]={0,0};\n'
          '    bool tbFlipHaveFrames=false;\n'
          '    bool tbSlotUncached[kDirectSlots];\n'
-         '    struct TbVigSaved { uint32_t off,srcSize,srcXy,outSize,outXy,opMode,qseedOp; };\n'
+         '    struct TbVigSaved { uint32_t off,srcSize,srcXy,outSize,outXy,opMode,qseedOp,srcFormat,unpackPattern,stride1,ubwcCtrl; };\n'
+         '    static uint32_t tbSwapRBUnpack(uint32_t pat) {\n'
+         '        uint32_t out=0;\n'
+         '        for(unsigned sh=0;sh<32;sh+=8){uint32_t b=(pat>>sh)&0xffu;if(b==1u)b=2u;else if(b==2u)b=1u;out|=(b<<sh);}\n'
+         '        return out;\n'
+         '    }\n'
          '    TbVigSaved tbVigSaved[4]={};\n'
          '    unsigned tbVigSavedCount=0;\n'
          '    bool tbScaledActive=false;\n'
+         '    bool tbUbwcActive=false;\n'
          '    void tbProbeDirectPipes() {\n'
          '        PE_Video video={};\n'
          '        uint32_t bootBase=kBootIova, bootEnd=kBootIova+0x2b00000u, bootStride=kBootStride;\n'
@@ -1268,9 +1313,13 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                tbDirectPipes[tbDirectPipeCount++]={s.off+0x14u,s.off+0x24u,a0-bootBase,s.bit};\n'
          '                tbDirectFlushMask|=s.bit;\n'
          '                if(s.off<=0xa000u && tbVigSavedCount<4) {\n'
+         '                    printf("TB710FU GopDisplay: vig %s probe off=%x\\n",s.name,s.off);\n'
          '                    TbVigSaved &v=tbVigSaved[tbVigSavedCount++];\n'
          '                    v={s.off,mdp[(s.off+0x00u)/4u],mdp[(s.off+0x08u)/4u],mdp[(s.off+0x0cu)/4u],\n'
-         '                       mdp[(s.off+0x10u)/4u],mdp[(s.off+0x38u)/4u],mdp[(s.off+0xa04u)/4u]};\n'
+         '                       mdp[(s.off+0x10u)/4u],mdp[(s.off+0x38u)/4u],mdp[(s.off+0xa04u)/4u],\n'
+         '                       mdp[(s.off+0x30u)/4u],mdp[(s.off+0x34u)/4u],mdp[(s.off+0x28u)/4u],mdp[(s.off+0x44u)/4u]};\n'
+         '                    printf("TB710FU GopDisplay: vig %s fmt=%08x unp=%08x op=%08x ubwc=%08x st1=%08x\\n",\n'
+         '                           s.name,v.srcFormat,v.unpackPattern,v.opMode,v.ubwcCtrl,v.stride1);\n'
          '                }\n'
          '                printf("TB710FU GopDisplay: direct pipe %s rec0 off=%x addr=%08x delta=%x stride=%u bit=%08x\\n",\n'
          '                       s.name,s.off,a0,a0-bootBase,st0,s.bit);\n'
@@ -1315,10 +1364,14 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        directOn=true;gDirectDisplay=this;\n',
          '        mdp=reinterpret_cast<volatile uint32_t *>(mdpMap->getVirtualAddress());\n'
          '        tbProbeDirectPipes();\n'
+         '        tb710fu_dpu_ubwc_init();\n'
          '        unsigned pipeMode=1;PE_parse_boot_argn("gop-direct-pipeline",&pipeMode,sizeof(pipeMode));\n'
          '        gopDirectPipeline=(pipeMode!=0);\n'
          '        unsigned irqMode=1;PE_parse_boot_argn("gop-fence-irq",&irqMode,sizeof(irqMode));\n'
          '        gopFenceIrq=(irqMode!=0);\n'
+         '        unsigned edgeMode=1;PE_parse_boot_argn("gop-fence-edge",&edgeMode,sizeof(edgeMode));\n'
+         '        gopFenceEdge=(edgeMode==1);\n'
+         '        nanoseconds_to_absolutetime(8000000ull,&tbFenceWatchdog);\n'
          '        unsigned latchMode=1;PE_parse_boot_argn("gop-latch-2stage",&latchMode,sizeof(latchMode));\n'
          '        tbTwoStage=(latchMode!=0);\n'
          '        nanoseconds_to_absolutetime(300000ull,&tbLatchLead);\n'
@@ -1437,22 +1490,63 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          '        tbScaledActive=true;\n'
          '    }\n'
-         '    void flip(uint32_t iova,uint32_t stride,uint32_t sx=0,uint32_t sy=0,uint32_t sw=0,uint32_t sh=0) {\n'
+         '    void tbRestoreVigUbwc() {\n'
+         '        if(!tbUbwcActive || !mdp)return;\n'
+         '        for(unsigned i=0;i<tbVigSavedCount;++i) {\n'
+         '            const TbVigSaved &v=tbVigSaved[i];\n'
+         '            const uint32_t p=v.off;\n'
+         '            mdp[(p+0x1cu)/4u]=0u;\n'
+         '            mdp[(p+0x28u)/4u]=v.stride1;\n'
+         '            mdp[(p+0x30u)/4u]=v.srcFormat;\n'
+         '            mdp[(p+0x34u)/4u]=v.unpackPattern;\n'
+         '            mdp[(p+0x38u)/4u]=v.opMode;\n'
+         '            mdp[(p+0x44u)/4u]=v.ubwcCtrl;\n'
+         '        }\n'
+         '        tbUbwcActive=false;\n'
+         '    }\n'
+         '    void flip(uint32_t iova,uint32_t stride,uint32_t sx=0,uint32_t sy=0,uint32_t sw=0,uint32_t sh=0,int slotIdx=-1) {\n'
          '        // Snapshot both dual-DSI INTF frame counters before CTL_FLUSH so latch\n'
          '        // completion proves both DSI0 (left) and DSI1 (right) stepped past this flip.\n'
          '        tbFlipFrame[0]=mdp[0x350acu/4u];\n'
          '        tbFlipFrame[1]=mdp[0x360acu/4u];\n'
          '        tbFlipHaveFrames=(tbFlipFrame[0]!=0 && tbFlipFrame[1]!=0);\n'
          '        shownStride=stride;\n'
-         '        for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
-         '            const TbDirectPipe &p=tbDirectPipes[i];\n'
-         '            mdp[p.addrOff/4u]=iova+p.delta;\n'
-         '            mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(stride&0xffffu);\n'
-         '        }\n'
          '        uint32_t fw=0,fh=0;getDisplayDimensions(&fw,&fh);\n'
          '        const bool scaled=(sw && sh && (sx!=0 || sy!=0 || sw!=fw || sh!=fh));\n'
-         '        if(scaled) tbApplyVigScaling(fw,fh,sx,sy,sw,sh);\n'
-         '        else if(tbScaledActive) tbRestoreVigScaling();\n'
+         '        uint32_t uIova=0,uPixOff=0,uPixPitch=0,uFlagPitch=0;\n'
+         '        const bool useUbwc=(slotIdx>=0 && !scaled && tbVigSavedCount==4u &&\n'
+         '            tb710fu_dpu_ubwc_get_slot(unsigned(slotIdx),&uIova,&uPixOff,&uPixPitch,&uFlagPitch,nullptr,nullptr,nullptr));\n'
+         '        if(useUbwc) {\n'
+         '            if(tbScaledActive) tbRestoreVigScaling();\n'
+         '            const uint32_t uCtrl=tb710fu_dpu_ubwc_static_ctrl();\n'
+         '            uint32_t errStatus=0;\n'
+         '            for(unsigned i=0;i<4u;++i) {\n'
+         '                const TbVigSaved &v=tbVigSaved[i];\n'
+         '                const uint32_t p=v.off;\n'
+         '                const uint32_t err=mdp[(p+0x138u)/4u];\n'
+         '                if(err) { if(tbUbwcActive) errStatus|=err; mdp[(p+0x138u)/4u]=1u<<31; }\n'
+         '                mdp[(p+0x14u)/4u]=uIova+uPixOff;\n'
+         '                mdp[(p+0x1cu)/4u]=uIova;\n'
+         '                mdp[(p+0x24u)/4u]=(mdp[(p+0x24u)/4u]&0xffff0000u)|(uPixPitch&0xffffu);\n'
+         '                mdp[(p+0x28u)/4u]=(mdp[(p+0x28u)/4u]&0xffff0000u)|(uFlagPitch&0xffffu);\n'
+         '                mdp[(p+0x30u)/4u]=(v.srcFormat&~(3u<<30))|(2u<<30);\n'
+         '                mdp[(p+0x34u)/4u]=tbSwapRBUnpack(v.unpackPattern);\n'
+         '                mdp[(p+0x38u)/4u]=v.opMode|1u;\n'
+         '                mdp[(p+0x44u)/4u]=uCtrl;\n'
+         '            }\n'
+         '            tbUbwcActive=true;\n'
+         '            tb710fu_dpu_ubwc_note_flip(true,errStatus);\n'
+         '        } else {\n'
+         '            if(tbUbwcActive) tbRestoreVigUbwc();\n'
+         '            for(unsigned i=0;i<tbDirectPipeCount;++i) {\n'
+         '                const TbDirectPipe &p=tbDirectPipes[i];\n'
+         '                mdp[p.addrOff/4u]=iova+p.delta;\n'
+         '                mdp[p.strideOff/4u]=(mdp[p.strideOff/4u]&0xffff0000u)|(stride&0xffffu);\n'
+         '            }\n'
+         '            if(scaled) tbApplyVigScaling(fw,fh,sx,sy,sw,sh);\n'
+         '            else if(tbScaledActive) tbRestoreVigScaling();\n'
+         '            if(slotIdx>=0) tb710fu_dpu_ubwc_note_flip(false,0);\n'
+         '        }\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
          '        for(unsigned c=0;c<tbDirectCtlCount;++c) mdp[tbDirectCtlFlush[c]/4u]=tbDirectFlushMask;\n'
          '        __asm__ volatile("dsb sy" ::: "memory");\n'
@@ -1626,6 +1720,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          'volatile uint32_t native_legacy_scan_return[3];\n'
          'volatile uint32_t native_legacy_frame_lag[8];\n'
          'volatile uint64_t native_legacy_pipe_stats[8];\n'
+         'volatile uint64_t native_legacy_fwait_stats[12];\n'
          'volatile uint64_t native_legacy_e1_stats[8];\n'
          '}\n'),
         ('    struct DirectSlot {OSObject *surface;IOMemoryDescriptor *memory;uint32_t iova;uint64_t used,physical;};\n',
@@ -1671,6 +1766,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    uint16_t e1Flags=0;\n'
          '    uint64_t e1StartUs=0,e1SurfReadyUs=0;\n'
          '    IOInterruptEventSource *fenceWakeSource=nullptr;\n'
+         '    bool gopFenceEdge=false,tbFenceEarly=false;\n'
+         '    unsigned tbFenceStartHz=0;\n'
+         '    uint64_t tbFenceWatchdog=0,tbFenceDeadline=0,tbFenceCallbackAt=0;\n'
+         '    enum FenceCheck { OtherCheck, WakeCheck, TimerCheck, EdgeCheck };\n'
+         '    FenceCheck tbFenceCheck=OtherCheck;\n'
          '    struct Taken { const OriginalLegacySwapRequest *request; uint64_t seq; };\n'
          '    Taken takenSwaps[8];\n'
          '    uint64_t takeSeq=0;\n'
@@ -1746,11 +1846,76 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    }\n'
          '    static void fenceWakeCallback(void *ctx) {\n'
          '        auto *d=static_cast<NativeLegacyDisplay *>(ctx);\n'
-         '        if(d && d->fenceWakeSource)d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);\n'
+         '        if(!d || !d->fenceWakeSource)return;\n'
+         '        __atomic_store_n(&d->tbFenceCallbackAt,mach_absolute_time(),__ATOMIC_RELEASE);\n'
+         '        d->fenceWakeSource->interruptOccurred(nullptr,nullptr,0);\n'
          '    }\n'
          '    static void fenceWakeFired(OSObject *owner,IOInterruptEventSource *,int) {\n'
-         '        static_cast<NativeLegacyDisplay *>(owner)->fenceTick(true);\n'
+         '        auto *d=static_cast<NativeLegacyDisplay *>(owner);\n'
+         '        const uint64_t at=__atomic_exchange_n(&d->tbFenceCallbackAt,0ull,__ATOMIC_ACQUIRE);\n'
+         '        if(at) {\n'
+         '            uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-at,&ns);\n'
+         '            native_legacy_fwait_stats[6]=native_legacy_fwait_stats[6]+1;\n'
+         '            native_legacy_fwait_stats[7]=native_legacy_fwait_stats[7]+ns/1000;\n'
+         '        }\n'
+         '        d->fenceTick(true);\n'
          '    }\n'
+         """    // IRQ is primary. Only a fresh high-refresh edge can justify one earlier
+    // check. Keep the original watchdog until it expires. A late callback
+    // already performs that check, so never queue a second one in the past.
+    void tbArmFenceTimer(bool firstDirect) {
+        tbFenceEarly=false;
+        if(tbFenceDeadline) {
+            if(mach_absolute_time()<tbFenceDeadline) {
+                fenceTimer->wakeAtTime(tbFenceDeadline);
+            } else {
+                tbFenceDeadline=0;
+                fenceTimer->setTimeoutUS(8000);
+            }
+            return;
+        }
+        if(gopFenceEdge && firstDirect && !latchRequest && native_legacy_vblank_active() &&
+           (tbFenceStartHz==120 || tbFenceStartHz==144) && tbFenceStartHz==vsyncHz &&
+           native_legacy_vblank_hz()==vsyncHz && vsyncInterval>tbLatchLead) {
+            const uint64_t edge=native_legacy_vblank_edge(),now=mach_absolute_time();
+            if(edge && edge<now && now-edge<vsyncInterval-tbLatchLead) {
+                const uint64_t delay=vsyncInterval-tbLatchLead-(now-edge);
+                // Leave at least half a watchdog for normal IRQ delivery, and
+                // avoid clustering a second timer right next to the watchdog.
+                if(delay>=tbFenceWatchdog/2 && delay+tbLatchLead<tbFenceWatchdog) {
+                    tbFenceDeadline=now+tbFenceWatchdog;
+                    tbFenceEarly=true;
+                    fenceTimer->wakeAtTime(now+delay);
+                    return;
+                }
+            }
+        }
+        fenceTimer->setTimeoutUS(8000);
+    }
+    FenceCheck tbFenceTimerCheck() {
+        const bool early=tbFenceEarly && mach_absolute_time()<tbFenceDeadline;
+        tbFenceEarly=false;
+        if(!early)tbFenceDeadline=0;
+        return early?EdgeCheck:TimerCheck;
+    }
+    void tbNoteFenceWait(const OriginalLegacySwapRequest *request,uint64_t ns,FenceCheck check) {
+        auto *s=native_legacy_fwait_stats;
+        s[0]=s[0]+1;s[1]=s[1]+ns/1000;
+        const unsigned hz=tbFenceStartHz;
+        if((hz==60 || hz==120 || hz==144) && hz==native_legacy_vblank_hz()) {
+            s[2]=s[2]+1;
+            if(ns>1000000000ull/hz)s[3]=s[3]+1;
+        }
+        const uint64_t accepted=validatedMachAt(request);
+        if(accepted && accepted<=fenceSince) {
+            uint64_t pre=0;absolutetime_to_nanoseconds(fenceSince-accepted,&pre);
+            s[4]=s[4]+1;s[5]=s[5]+pre/1000;
+        }
+        if(check==EdgeCheck)s[9]=s[9]+1;
+        if(check==TimerCheck)s[10]=s[10]+1;
+        if(check==WakeCheck)s[11]=s[11]+1;
+    }
+"""
          '    bool presentNotDue(const OriginalLegacySwapRequest *request) {\n'
          '        if(!gopTimedPresent || !request || !vsyncInterval || (!vsyncArmed && !latchRequest))return false;\n'
          '#if defined(NATIVE_LEGACY_MACOS) && NATIVE_LEGACY_MACOS\n'
@@ -1780,6 +1945,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        const uint64_t lastPa=count?directPages[count-1]:0;\n'
          '        slot={surface,memory,iova,directClock,firstPa,midPa,lastPa};\n'
          '        tbSlotUncached[pick]=native_legacy_pages_uncached(directPages,count);\n'
+         '        tb710fu_dpu_ubwc_note_slot(pick,firstPa);\n'
          '        native_legacy_direct[1]=native_legacy_direct[1]+1;\n'),
         ('    bool gpuWrote(const OriginalLegacySwapRequest *request) {\n'
          '        traceGpuComplete=false;\n'
@@ -1824,8 +1990,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    void fenceTick() {transferred=false;kickSwapQueue();}\n',
          '    bool gpuWrote(const OriginalLegacySwapRequest *request,const DirectSlot *slot=nullptr) {\n'
          '        traceGpuComplete=false;\n'
+         '        const FenceCheck check=tbFenceCheck;tbFenceCheck=OtherCheck;\n'
          '        if(fenceFor!=request) {\n'
          '            disarmFenceWatch();\n'
+         '            tbFenceEarly=false;tbFenceDeadline=0;\n'
          '            fenceFor=request;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;\n'
          '            e1HaveSurf=false;e1SurfTarget[0]=e1SurfTarget[1]=0;e1SurfEpoch=0;\n'
          '            e1Flags=0;e1StartUs=0;e1SurfReadyUs=0;\n'
@@ -1838,8 +2006,18 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        NativeAdrenoSurfaceFenceInfo sfi={};\n'
          '        bool known=false;\n'
          '        const bool useE1Query=(&native_adreno_surface_fence!=nullptr) && (slot!=nullptr);\n'
+         '        int qCompSlot=-1;uint64_t qCompFirst=0;\n'
          '        if(useE1Query) {\n'
-         '            known=native_adreno_surface_fence(slot->physical,slot->midPhysical,slot->lastPhysical,&sfi);\n'
+         '            uint64_t qFirst=slot->physical,qMid=slot->midPhysical,qLast=slot->lastPhysical;\n'
+         '            const ptrdiff_t sIdx=slot-directSlots;\n'
+         '            if(sIdx>=0 && sIdx<ptrdiff_t(kDirectSlots)) {\n'
+         '                uint64_t cFirst=0,cMid=0,cLast=0;\n'
+         '                if(tb710fu_dpu_ubwc_get_slot_any(unsigned(sIdx),nullptr,nullptr,nullptr,nullptr,&cFirst,&cMid,&cLast) && cFirst) {\n'
+         '                    qFirst=cFirst;qMid=cMid;qLast=cLast;\n'
+         '                    qCompSlot=int(sIdx);qCompFirst=cFirst;\n'
+         '                }\n'
+         '            }\n'
+         '            known=native_adreno_surface_fence(qFirst,qMid,qLast,&sfi);\n'
          '            submitted=sfi.global_submitted;retired=sfi.global_retired;\n'
          '            detail[0]=sfi.ring_done[0];detail[1]=sfi.ring_done[1];detail[2]=sfi.detail_state;\n'
          '        } else {\n'
@@ -1881,6 +2059,9 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          '        const bool done=(gopSurfaceFence && e1HaveSurf)?surfDone:globalDone;\n'
          '        if(done) {\n'
+         '            if(known && qCompSlot>=0 && qCompFirst) {\n'
+         '                tb710fu_dpu_ubwc_try_mark_written(unsigned(qCompSlot),qCompFirst,sfi.ring_done[0],sfi.ring_done[1],retired);\n'
+         '            }\n'
          '            disarmFenceWatch();\n'
          '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
          '            traceGpuComplete=true;\n'
@@ -1892,6 +2073,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                native_legacy_direct[10]=native_legacy_direct[10]+us;\n'
          '                if(us>native_legacy_direct[11])native_legacy_direct[11]=us;\n'
          '                if(us>=8000)native_legacy_direct[13]=native_legacy_direct[13]+1;\n'
+         '                tbNoteFenceWait(request,ns,check);\n'
          '            }\n'
          '            if(gopSurfaceFence && e1HaveSurf && !globalDone) {\n'
          '                native_legacy_e1_stats[5]=native_legacy_e1_stats[5]+1;\n'
@@ -1906,8 +2088,10 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        }\n'
          # Origin-Commit: UniXNU/GopFramebuffer@f76861825ce2a9903c614cb03d9d942b2a2d8f71
          # Announce demand once, as soon as the first fence check fails.
-         '        if(!fenceSince) {\n'
+         '        const bool firstWait=!fenceSince;\n'
+         '        if(firstWait) {\n'
          '            fenceSince=mach_absolute_time();native_legacy_direct[9]=native_legacy_direct[9]+1;stat(6);note(2,-1,request);\n'
+         '            tbFenceStartHz=native_legacy_vblank_hz();\n'
          '            if(&native_adreno_display_fence_wait)native_adreno_display_fence_wait();\n'
          '        }\n'
          '        uint64_t ns=0;absolutetime_to_nanoseconds(mach_absolute_time()-fenceSince,&ns);\n'
@@ -1921,9 +2105,11 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(useIrq) {\n'
          '            const bool useSurf=gopSurfaceFence && e1HaveSurf && !(e1Flags&((1u<<0)|(1u<<4)));\n'
          '            fenceWatchArmed=true;\n'
-         '            fenceTimer->setTimeoutUS(8000);\n'
+         '            tbArmFenceTimer(firstWait && slot);\n'
          '            native_adreno_arm_display_watch(e1SurfTarget[0],e1SurfTarget[1],fenceTarget,useSurf);\n'
          '        } else {\n'
+         '            tbFenceEarly=false;\n'
+         '            if(tbFenceDeadline && tbFenceDeadline<=mach_absolute_time())tbFenceDeadline=0;\n'
          '            fenceTimer->setTimeoutUS(200);\n'
          '        }\n'
          '        return false;\n'
@@ -1931,11 +2117,15 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '    static void fenceFired(OSObject *owner,IOTimerEventSource *) {static_cast<NativeLegacyDisplay *>(owner)->fenceTick(false);}\n'
          '    void fenceTick(bool fromIrq=false) {\n'
          '        if(!fenceFor && !stagedRequest && !transferred)return;\n'
+         '        tbFenceCheck=OtherCheck;\n'
          '        if(fromIrq) {\n'
+         '            tbFenceCheck=WakeCheck;\n'
          '            if(fenceTimer)fenceTimer->cancelTimeout();\n'
          '            fenceWatchArmed=false;\n'
          '            if(fenceFor)native_legacy_pipe_stats[2]=native_legacy_pipe_stats[2]+1;\n'
          '        } else if(fenceWatchArmed) {\n'
+         '            tbFenceCheck=tbFenceTimerCheck();\n'
+         '            if(tbFenceCheck==EdgeCheck && fenceFor)native_legacy_fwait_stats[8]=native_legacy_fwait_stats[8]+1;\n'
          '            fenceWatchArmed=false;\n'
          '            if(&native_adreno_disarm_display_watch)native_adreno_disarm_display_watch();\n'
          '            if(fenceFor)native_legacy_pipe_stats[3]=native_legacy_pipe_stats[3]+1;\n'
@@ -1968,7 +2158,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        clearStaged();\n'
          '        tbEnsureDirectCoherent(slot,planeOffset,planeBytes);\n'
          '        native_legacy_swap_stage(1);\n'
-         '        flip(planeIova,stride,sx,sy,sw,sh);directBoot=false;\n'
+         '        flip(planeIova,stride,sx,sy,sw,sh,slot);directBoot=false;\n'
          '        tbCommitPendingSwap(request);\n'
          '        native_legacy_blank_power(false);\n'
          '        native_legacy_direct[0]=native_legacy_direct[0]+1;countFormat(5);\n'
@@ -2090,7 +2280,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        shownSlot=pendingSlot;pendingSlot=-1;\n'
          '        stat(10);note(5,shownSlot,latchRequest);\n'
          '        const OriginalLegacySwapRequest *request=latchRequest;latchRequest=nullptr;\n'
-         '        if(!retireSwap(request,true,latchNow))return;\n'
+         '        (void)retireSwap(request,true,latchNow);\n'
          '        if(stagedRequest) {\n'
          '            if(stagedReady)flipStagedNow();\n'
          '            return;\n'
@@ -2220,6 +2410,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        if(!(retire==1 || cpuPresent==1 || force))return false;\n'
          '        const OriginalLegacySwapRequest *curSwap=nullptr;\n'
          '        memcpy(&curSwap,reinterpret_cast<const unsigned char *>(this)+kLegacyCurrentSwap,sizeof(curSwap));\n'
+         '        if(tbActiveSwap && curSwap!=tbActiveSwap)tbActiveSwap=nullptr;\n'
          '        if(tbActiveSwap==request && curSwap==request) {\n'
          '            tbActiveSwap=nullptr;\n'
          '        } else {\n'
@@ -2258,8 +2449,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;\n'
          '        for(auto &entry: validated)entry=nullptr;\n'
          '        gpuRequest=nullptr;gpuRetired=false;transferred=false;\n',
-         '    bool cancelSwapsAfterTimeout() override {\n'
-         '        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;\n'
+         '    void tbResetInflightSwaps() {\n'
          '        disarmFenceWatch();\n'
          '        if(fenceTimer)fenceTimer->cancelTimeout();\n'
          '        if(latchTimer)latchTimer->cancelTimeout();\n'
@@ -2268,7 +2458,15 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '        clearStaged();for(auto &tk:takenSwaps)tk={};resetScanReturn();\n'
          '        fenceFor=nullptr;fenceTarget=0;fenceSince=0;fenceCaptured=false;fenceSlow=false;traceGpuComplete=false;\n'
          '        for(unsigned i=0;i<8;++i){validated[i]=nullptr;validatedAt[i]=0;validatedAtMach[i]=0;traceRequestIds[i]=0;}\n'
-         '        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;pendingSwapAbsTime=0;tbActiveSwap=nullptr;timedKickDeferred=false;\n'),
+         '        gpuRequest=nullptr;gpuRetired=false;transferred=false;pendingSwapTime=0;pendingSwapAbsTime=0;tbActiveSwap=nullptr;timedKickDeferred=false;\n'
+         '    }\n'
+         '    static IOReturn tbResetSwapsAction(OSObject *owner,void *,void *,void *,void *) {\n'
+         '        static_cast<NativeLegacyDisplay *>(owner)->tbResetInflightSwaps();\n'
+         '        return kIOReturnSuccess;\n'
+         '    }\n'
+         '    bool cancelSwapsAfterTimeout() override {\n'
+         '        native_legacy_swap_timeouts=native_legacy_swap_timeouts+1;\n'
+         '        tbResetInflightSwaps();\n'),
         ('    IOReturn collectCompletionReports(uint32_t swapID,void *,uint32_t *,uint32_t) override {\n'
          '        auto self=reinterpret_cast<unsigned char *>(this);\n'
          '        const unsigned char *swap=nullptr;memcpy(&swap,self+kLegacyCurrentSwap,sizeof(swap));\n'
@@ -2526,7 +2724,7 @@ OSDefineOperatorMethods(NativeLegacyDisplay)'''
          '                tbEnsureDirectCoherent(slot,planeOffset,planeBytes);\n'
          '                noteScanTaken(request,directSlots[slot].memory);\n'
          '                native_legacy_swap_stage(1);\n'
-         '                flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3]);directBoot=false;\n'
+         '                flip(planeIova,uint32_t(sourceStride),srect[0],srect[1],srect[2],srect[3],slot);directBoot=false;\n'
          '                tbCommitPendingSwap(request);\n'),
         ('        if(!gpuBypass && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {\n',
          '        if(!gpuBypass && !isScaled && !rotFlags && !isSubDest && native_legacy_gpu_offer(this,memory,sourceStride,width,height,half?halfOfferFormat():NGP_BGRX8888)) {\n'),

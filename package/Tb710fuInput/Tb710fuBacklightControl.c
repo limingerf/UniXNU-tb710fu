@@ -93,6 +93,22 @@ SYSCTL_PROC(_kern, OID_AUTO, tb710fu_double_tap_wake,
     CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, double_tap_wake_sysctl, "I", "TB710FU double-tap-to-wake enable (0/1)");
 
+static int no_sleep_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    int val = tb710fu_no_sleep_get();
+    int err = sysctl_handle_int(oidp, &val, 0, req);
+    if (err || !req->newptr) return err;
+    tb710fu_no_sleep_set(val != 0);
+    return 0;
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_no_sleep,
+    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, no_sleep_sysctl, "I", "TB710FU keep-awake mode (1=screen-off only, skip deep standby)");
+
 static int pen_sysctl SYSCTL_HANDLER_ARGS
 {
     (void)oidp;

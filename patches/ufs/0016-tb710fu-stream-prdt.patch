@@ -1,0 +1,423 @@
+Subject: [PATCH] Stream PRDT into command slots and iterate UFS transfers
+Origin-Commit: 8f7ea0f20edef952a62233275c2e1ac659f281e2
+Upstream-Ref: UniXNU/ShengUfs@4d086a9fa1f4f73328ffde9ff0fb4c406087b287
+
+Backport the command-slot table and iterative read/write logic. Preserve
+TB710FU DMA cache maintenance, retry handling, slot ownership and timeouts.
+The pinned revision has no pipelined hostReadRuns entry point.
+Exercise actual descriptor decoding and direct and staged I/O in the
+existing in-memory controller model, including a failed second translation.
+
+diff --git a/RootCommands.h b/RootCommands.h
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -79,7 +79,7 @@
+ // hostSubmit's halves: hostIssue rings the doorbell (*deadline: when the command times out); hostAwait polls for its completion.
+ // One caller may have commands of several slots outstanding between them.
+ // Zero copy (Linux ufshcd and Apple's storage drivers DMA straight into the request's pages): a physical region description table
+-// built from the caller's buffer (hostBuildPrds) instead of the slot's data area. Up to kMaxPrds entries of up to 256 KiB each, at most
++// built from the caller's buffer (hostBuildPrdsToTable) instead of the slot's data area. Up to kMaxPrds entries of up to 256 KiB each, at most
+ // kXferMax per command; the caller's buffer gets the cache maintenance the data area otherwise gets.
+ struct UfsPrd { uint64_t addr; uint32_t bytes; };
+ static constexpr unsigned kMaxPrds = (kUcdStride - kPrdtOffset) / 16;
+@@ -91,6 +91,8 @@
+ // SCSI opcode, or the UPIU transaction type for others). The log names the oldest, so a command that does not complete is visible.
+ static volatile uint64_t gSlotIssuedAt[kSlots] = {};
+ static volatile uint8_t gSlotOpcode[kSlots] = {};
++
++static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32_t *table);
+ 
+ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dataBytes, uint32_t timeoutUs, uint64_t *deadline,
+                            uint32_t *ocs, const UfsPrd *prd = nullptr, unsigned prds = 0, const void *buffer = nullptr)
+@@ -135,18 +137,22 @@
+   words[7] = entries | ((kPrdtOffset >> 2) << 16);
+   if (dataBytes) {
+     uint32_t *table = reinterpret_cast<uint32_t *> (slot.ucd + kPrdtOffset);
+-    uint64_t sum = 0;
+-    for (unsigned i = 0; i < entries; ++i) {
+-      const uint64_t address = prds ? prd[i].addr : slot.dataPhys;
+-      const uint32_t bytes = prds ? prd[i].bytes : dataBytes;
+-      if (!bytes || bytes > kPrdMax || (bytes & 3) || (address & 3)) return kIOReturnBadArgument;
+-      table[4 * i] = static_cast<uint32_t> (address);
+-      table[4 * i + 1] = static_cast<uint32_t> (address >> 32);
+-      table[4 * i + 2] = 0;
+-      table[4 * i + 3] = bytes - 1;
+-      sum += bytes;
+-    }
+-    if (sum != dataBytes) return kIOReturnBadArgument;
++    if (prds && !prd) {
++      if (hostBuildPrdsToTable (buffer, dataBytes, table) != prds) return kIOReturnBadArgument;
++    } else {
++      uint64_t sum = 0;
++      for (unsigned i = 0; i < entries; ++i) {
++        const uint64_t address = prds ? prd[i].addr : slot.dataPhys;
++        const uint32_t bytes = prds ? prd[i].bytes : dataBytes;
++        if (!bytes || bytes > kPrdMax || (bytes & 3) || (address & 3)) return kIOReturnBadArgument;
++        table[4 * i] = static_cast<uint32_t> (address);
++        table[4 * i + 1] = static_cast<uint32_t> (address >> 32);
++        table[4 * i + 2] = 0;
++        table[4 * i + 3] = bytes - 1;
++        sum += bytes;
++      }
++      if (sum != dataBytes) return kIOReturnBadArgument;
++    }
+   }
+   if (!gListUncached) cacheCivac (slot.utrd, 32);
+   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+@@ -464,59 +470,72 @@
+ // The PRDT of a buffer for zero copy: its pages' DMA addresses (hostDmaAddress, supplied by the port; 0 = not reachable), adjacent
+ // pages merged. 0 when the buffer does not qualify (not page aligned, a partial page, longer than kXferMax, an unreachable page, more
+ // than kMaxPrds entries): the caller then uses the slot's data area.
+-static unsigned hostBuildPrds (const void *buffer, uint64_t bytes, UfsPrd *prd)
++static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32_t *table)
+ {
+   if (!gZeroCopy || (reinterpret_cast<uintptr_t> (buffer) & 4095) || !bytes || (bytes & 4095) || bytes > kXferMax) return 0;
+   unsigned count = 0;
++  uint64_t prevAddr = 0;
++  uint32_t prevBytes = 0;
+   for (uint64_t at = 0; at < bytes; at += 4096) {
+     const uint64_t address = hostDmaAddress (static_cast<const uint8_t *> (buffer) + at);
+     if (!address || (address & 4095)) return 0;
+-    if (count && prd[count - 1].addr + prd[count - 1].bytes == address && prd[count - 1].bytes + 4096 <= kPrdMax) {
+-      prd[count - 1].bytes += 4096;
++    if (count && prevAddr + prevBytes == address && prevBytes + 4096 <= kPrdMax) {
++      prevBytes += 4096;
++      if (table) table[4 * (count - 1) + 3] = prevBytes - 1;
+     } else {
+       if (count == kMaxPrds) return 0;
+-      prd[count].addr = address; prd[count].bytes = 4096; ++count;
++      prevAddr = address;
++      prevBytes = 4096;
++      if (table) {
++        table[4 * count] = static_cast<uint32_t> (address);
++        table[4 * count + 1] = static_cast<uint32_t> (address >> 32);
++        table[4 * count + 2] = 0;
++        table[4 * count + 3] = 4095U;
++      }
++      ++count;
+     }
+   }
+   return count;
+ }
+ 
+-// Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: one command of up to kXferMax straight into dst when it
+-// qualifies for zero copy, else commands of up to kDataMax through the slot's data area.
++// Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: iterative (no kernel-stack PRD array or recursion)
++// so deep APFS/VFS call chains stay well inside the 16 KiB kernel stack.
+ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
+   if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
+     return kIOReturnBadArgument;
+   }
+-  UfsPrd prd[kMaxPrds];
+-  const unsigned prds = blocks <= kXferMax / 4096 ? hostBuildPrds (dst, uint64_t (blocks) * 4096, prd) : 0;
+-  if (!prds && blocks > kDataMax / 4096) {
+-    // Beyond one command: pieces of kXferMax (each tried for zero copy again), or of kDataMax through the data area.
+-    const uint32_t step = blocks > kXferMax / 4096 ? kXferMax / 4096 : kDataMax / 4096;
+-    for (uint32_t done = 0; done < blocks; done += step) {
+-      const uint32_t chunk = blocks - done > step ? step : blocks - done;
+-      IOReturn status = hostRead4k (lun, lba + done, chunk, static_cast<uint8_t *> (dst) + uint64_t (done) * 4096);
+-      if (status != kIOReturnSuccess) return status;
+-    }
+-    return kIOReturnSuccess;
+-  }
+-  bool pooled;
+-  const UfsSlot slot = hostSlotTake (&pooled);
+-  gRootDiagnostic.lba = lba;
+-  __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+-  uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+-                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+-  uint32_t scsi = 0;
+-  IOReturn status;
+-  for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, lun, cdb, 10, 2, blocks * 4096U, 10000000, &scsi, prds ? prd : nullptr, prds, prds ? dst : nullptr);
+-    if (!hostRetryable (status, scsi, attempt)) break;
+-  }
+-  if (status == kIOReturnSuccess && !prds) {
+-    memcpy (dst, slot.data, blocks * 4096U);
+-  }
+-  hostSlotGive (slot, pooled);
+-  return status;
++  uint32_t done = 0;
++  while (done < blocks) {
++    const uint32_t rem = blocks - done;
++    uint32_t chunk = rem > kXferMax / 4096 ? kXferMax / 4096 : rem;
++    uint8_t *curDst = static_cast<uint8_t *> (dst) + uint64_t (done) * 4096;
++    unsigned prds = hostBuildPrdsToTable (curDst, uint64_t (chunk) * 4096, nullptr);
++    if (!prds && chunk > kDataMax / 4096) {
++      chunk = kDataMax / 4096;
++      prds = hostBuildPrdsToTable (curDst, uint64_t (chunk) * 4096, nullptr);
++    }
++    const uint64_t curLba = lba + done;
++    bool pooled;
++    const UfsSlot slot = hostSlotTake (&pooled);
++    gRootDiagnostic.lba = curLba;
++    __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
++    uint8_t cdb[10] = { 0x28, 0, uint8_t (curLba >> 24), uint8_t (curLba >> 16), uint8_t (curLba >> 8), uint8_t (curLba),
++                        0, uint8_t (chunk >> 8), uint8_t (chunk), 0 };
++    uint32_t scsi = 0;
++    IOReturn status;
++    for (unsigned attempt = 0;; ++attempt) {
++      status = hostScsiDir (slot, lun, cdb, 10, 2, chunk * 4096U, 10000000, &scsi, nullptr, prds, prds ? curDst : nullptr);
++      if (!hostRetryable (status, scsi, attempt)) break;
++    }
++    if (status == kIOReturnSuccess && !prds) {
++      memcpy (curDst, slot.data, chunk * 4096U);
++    }
++    hostSlotGive (slot, pooled);
++    if (status != kIOReturnSuccess) return status;
++    done += chunk;
++  }
++  return kIOReturnSuccess;
+ }
+ 
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+@@ -552,37 +571,41 @@
+   return true;
+ }
+ 
+-// WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; the range must lie inside one open window.
++// WRITE(10) of `blocks` 4096-byte blocks from src to lba on LUN 0; iterative (no kernel-stack PRD array or recursion).
+ static IOReturn hostWrite4k (uint8_t lun, uint64_t lba, uint32_t blocks, const void *src, bool fua = false)
+ {
+   if (!gHost.ready || !src || !blocks || blocks > kXferMax / 4096 || lun != 0 || !hostInWindow (lba, blocks)) {
+     return kIOReturnBadArgument;
+   }
+-  UfsPrd prd[kMaxPrds];
+-  const unsigned prds = hostBuildPrds (src, uint64_t (blocks) * 4096, prd);
+-  if (!prds && blocks > kDataMax / 4096) {
+-    for (uint32_t done = 0; done < blocks; done += kDataMax / 4096) {
+-      const uint32_t chunk = blocks - done > kDataMax / 4096 ? kDataMax / 4096 : blocks - done;
+-      IOReturn status = hostWrite4k (lun, lba + done, chunk, static_cast<const uint8_t *> (src) + uint64_t (done) * 4096, fua);
+-      if (status != kIOReturnSuccess) return status;
+-    }
+-    return kIOReturnSuccess;
+-  }
+-  bool pooled;
+-  const UfsSlot slot = hostSlotTake (&pooled);
+-  gRootDiagnostic.lba = lba;
+-  __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
+-  if (!prds) memcpy (slot.data, src, blocks * 4096U);
+-  uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+-                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+-  uint32_t scsi = 0;
+-  IOReturn status;
+-  for (unsigned attempt = 0;; ++attempt) {
+-    status = hostScsiDir (slot, 0, cdb, 10, 1, blocks * 4096U, 15000000, &scsi, prds ? prd : nullptr, prds, prds ? src : nullptr);
+-    if (!hostRetryable (status, scsi, attempt)) break;
+-  }
+-  hostSlotGive (slot, pooled);
+-  return status;
++  uint32_t done = 0;
++  while (done < blocks) {
++    const uint32_t rem = blocks - done;
++    uint32_t chunk = rem;
++    const uint8_t *curSrc = static_cast<const uint8_t *> (src) + uint64_t (done) * 4096;
++    unsigned prds = hostBuildPrdsToTable (curSrc, uint64_t (chunk) * 4096, nullptr);
++    if (!prds && chunk > kDataMax / 4096) {
++      chunk = kDataMax / 4096;
++      prds = hostBuildPrdsToTable (curSrc, uint64_t (chunk) * 4096, nullptr);
++    }
++    const uint64_t curLba = lba + done;
++    bool pooled;
++    const UfsSlot slot = hostSlotTake (&pooled);
++    gRootDiagnostic.lba = curLba;
++    __atomic_fetch_add (prds ? &gDirectCommands : &gStagedCommands, 1, __ATOMIC_RELAXED);
++    if (!prds) memcpy (slot.data, curSrc, chunk * 4096U);
++    uint8_t cdb[10] = { 0x2a, uint8_t (fua ? 0x08 : 0), uint8_t (curLba >> 24), uint8_t (curLba >> 16), uint8_t (curLba >> 8), uint8_t (curLba),
++                        0, uint8_t (chunk >> 8), uint8_t (chunk), 0 };
++    uint32_t scsi = 0;
++    IOReturn status;
++    for (unsigned attempt = 0;; ++attempt) {
++      status = hostScsiDir (slot, 0, cdb, 10, 1, chunk * 4096U, 15000000, &scsi, nullptr, prds, prds ? curSrc : nullptr);
++      if (!hostRetryable (status, scsi, attempt)) break;
++    }
++    hostSlotGive (slot, pooled);
++    if (status != kIOReturnSuccess) return status;
++    done += chunk;
++  }
++  return kIOReturnSuccess;
+ }
+ 
+ // SYNCHRONIZE CACHE(10) for the whole LUN: every write that completed before this call is on the medium when it returns.
+diff --git a/tests/RootCommandsBridge.cpp b/tests/RootCommandsBridge.cpp
+--- a/tests/RootCommandsBridge.cpp
++++ b/tests/RootCommandsBridge.cpp
+@@ -51,7 +51,8 @@
+ static bool hostInterruptMode() { return false; }
+ static void hostWaitCompletion(unsigned, uint32_t, uint64_t) { IODelay(2); }
+ static void hostWaitDone(uint64_t) {}
+-static uint64_t hostDmaAddress(const void *) { return 0; }   // no zero copy in the host model
++static uint64_t (*testDmaAddress)(const void *) = nullptr;
++static uint64_t hostDmaAddress(const void *p) { return testDmaAddress ? testDmaAddress(p) : 0; }
+ #include "../RootCommands.h"
+ #include "../RootQueue.h"
+ extern "C" {
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -17,6 +17,48 @@
+ static unsigned writes, releases;
+ static bool dataAcquired;     // a data area was taken back from the device (the descriptor and the request list line are smaller)
+ static bool released;
++
++// Use unused slot data for the simulated caller's pages. Both cache callbacks
++// then see pointers into the same array as the real descriptor and bounce area.
++static_assert(kExtraDataOffset+kXferMax+4096+1 <= sizeof(memory));
++static unsigned translations, failAt, stride, misalign;
++static uint64_t mapPage(const void *p)
++{
++  const uintptr_t base=reinterpret_cast<uintptr_t>(memory+kExtraDataOffset);
++  const uintptr_t va=reinterpret_cast<uintptr_t>(p);
++  assert(va>=base && va<base+kXferMax+4096 && ((va-base)&4095)==0);
++  if (++translations==failAt) return 0;
++  return gHost.phys+kExtraDataOffset+(va-base)*stride+misalign;
++}
++
++struct Transfer {
++  uint32_t lba, blocks, prds;
++  bool fua, write;
++};
++static std::vector<Transfer> logTransfers;
++static void transfer(const uint8_t *utrd, const uint8_t *cmd)
++{
++  const bool write=cmd[16]==0x2a;
++  assert(write || cmd[16]==0x28);
++  const uint32_t count=*reinterpret_cast<const uint32_t *>(utrd+28)&65535;
++  const uint32_t blocks=uint32_t(cmd[23])<<8|cmd[24];
++  logTransfers.push_back({loadBe32(cmd+18),blocks,count,(cmd[17]&8)!=0,write});
++  const uint32_t *table=reinterpret_cast<const uint32_t *>(cmd+kPrdtOffset);
++  assert(count && count<=kMaxPrds);
++  unsigned total=0;
++  if (write) written.clear();
++  for (unsigned i=0; i<count; ++i) {
++    const uint64_t addr=table[4*i]|(uint64_t(table[4*i+1])<<32);
++    const uint32_t bytes=table[4*i+3]+1;
++    assert(table[4*i+2]==0 && bytes && bytes<=kPrdMax && !(bytes&4095));
++    assert(addr>=gHost.phys && addr-gHost.phys+bytes<=device.size());
++    auto *p=device.data()+(addr-gHost.phys);
++    if (write) written.insert(written.end(),p,p+bytes);
++    else std::fill_n(p,bytes,uint8_t(0x80+logTransfers.size()));
++    total+=bytes;
++  }
++  assert(total==blocks*4096);
++}
+ 
+ static uint64_t io(unsigned op,uint64_t address,uint64_t value,void *bytes)
+ {
+@@ -44,11 +86,13 @@
+       if (cmd[0]==1) assert(cmd[3]==entry);            // SCSI task tag: the request list entry
+       assert(gSlotOpcode[slot]==cmd[cmd[0]==1?16:12]);   // the log's record of the command in flight
+       std::fill(rsp,rsp+512,0);
+-      if (cmd[0]==1 && cmd[16]==0x2a) {                 // WRITE(10): keep what the data area held
++      if (testDmaAddress) {
++        transfer(utrd,cmd);
++      } else if (cmd[0]==1 && cmd[16]==0x2a) {                 // WRITE(10): keep what the data area held
+         const uint32_t n=uint32_t(cmd[23])<<8|cmd[24];
+         written.assign(device.data()+ufsSlotDataOffset(slot),device.data()+ufsSlotDataOffset(slot)+n*4096);
+       }
+-      if (!(cmd[0]==1 && cmd[16]==0x2a)) memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);   // a write leaves its buffer
++      if (!testDmaAddress && !(cmd[0]==1 && cmd[16]==0x2a)) memset(device.data()+ufsSlotDataOffset(slot),0x7b+slot,kDataMax);   // a write leaves its buffer
+       *reinterpret_cast<uint32_t *>(device.data()+ufsSlotUtrdOffset(slot)+8)=0;
+       if (fault==Fault::Empty) return 0;
+       memcpy(rsp,cmd,32); rsp[0]=cmd[0]+0x20; rsp[1]=0;
+@@ -97,6 +141,82 @@
+   assert(writes==oldWrites && releases==oldReleases);
+   assert(!memcmp(old.data(),memory,sizeof(memory)));
+ }
++static void testPrdt()
++{
++  reset();
++  const unsigned freeBefore=ufs_test_free_slots();
++  uint8_t *p=memory+kExtraDataOffset;
++  translations=failAt=misalign=0;
++  stride=1;
++  testDmaAddress=mapPage;
++  std::array<uint32_t,4*kMaxPrds+1> table{};
++  table.back()=0x513177ac;
++  const uint64_t first=gHost.phys+kExtraDataOffset;
++  assert(hostBuildPrdsToTable(p+1,4096,nullptr)==0);
++  assert(hostBuildPrdsToTable(p,4095,nullptr)==0);
++  assert(hostBuildPrdsToTable(p,kXferMax+4096,nullptr)==0 && !translations);
++  misalign=1;
++  assert(hostBuildPrdsToTable(p,4096,nullptr)==0);
++  misalign=0;
++  assert(hostBuildPrdsToTable(p,kPrdMax+4096,table.data())==2);
++  assert((table[0]|(uint64_t(table[1])<<32))==first && table[1]!=0);
++  assert((table[4]|(uint64_t(table[5])<<32))==first+kPrdMax);
++  assert(table[3]==kPrdMax-1 && table[7]==4095);
++  stride=2;
++  assert(hostBuildPrdsToTable(p,4096*kMaxPrds,table.data())==kMaxPrds);
++  for (unsigned i=0; i<kMaxPrds; ++i) {
++    assert((table[4*i]|(uint64_t(table[4*i+1])<<32))==first+i*8192);
++    assert(!table[4*i+2] && table[4*i+3]==4095);
++  }
++  assert(hostBuildPrdsToTable(p,4096*(kMaxPrds+1),nullptr)==0);
++  assert(hostBuildPrdsToTable(p,4096*(kMaxPrds+1),table.data())==0);
++  assert(table.back()==0x513177ac);
++
++  // A mapping lost between sizing and encoding must never ring the doorbell.
++  stride=1;
++  translations=0;
++  failAt=4;
++  assert(ufs_test_read(0,77,2,p)==kIOReturnBadArgument);
++  assert(translations==4 && !writes && !releases && !gHost.poisoned);
++  assert(ufs_test_free_slots()==freeBefore && __atomic_load_n(&gSlotsBusy,__ATOMIC_RELAXED)==0);
++  failAt=0;
++
++  // A full-size direct request and a trailing page stay sequential.
++  logTransfers.clear();
++  assert(ufs_test_read(0,100,257,p)==0 && dataAcquired);
++  assert(logTransfers.size()==2 && logTransfers[0].prds==4 && logTransfers[1].prds==1);
++  assert(logTransfers[0].lba==100 && logTransfers[0].blocks==256 && !logTransfers[0].write);
++  assert(logTransfers[1].lba==356 && logTransfers[1].blocks==1 && !logTransfers[1].write);
++  assert(p[0]==0x81 && p[kXferMax-1]==0x81 && p[kXferMax]==0x82 && p[kXferMax+4095]==0x82);
++
++  assert(ufs_test_store_open(8192,256));
++  logTransfers.clear();
++  assert(hostWrite4k(0,8193,256,p,true)==kIOReturnBadArgument && logTransfers.empty());
++  dataAcquired=false;
++  for (unsigned i=0;i<kXferMax;++i) p[i]=uint8_t(i/4096);
++  assert(hostWrite4k(0,8192,256,p,true)==0 && !dataAcquired);
++  assert(logTransfers.size()==1 && logTransfers[0].write && logTransfers[0].fua && logTransfers[0].prds==4);
++  assert(written.size()==kXferMax && !memcmp(written.data(),p,kXferMax));
++
++  // Unaligned requests exercise the bounce path, including the final partial batch.
++  logTransfers.clear();
++  assert(ufs_test_read(0,100,257,p+1)==0 && logTransfers.size()==9);
++  for (unsigned i=0;i<9;++i) {
++    const auto &t=logTransfers[i];
++    assert(!t.write && t.lba==100+32*i && t.blocks==(i==8?1U:32U) && t.prds==1);
++    assert(p[1+kDataMax*i]==0x81+i);
++  }
++  logTransfers.clear();
++  assert(hostWrite4k(0,8192,65,p+1,true)==0 && logTransfers.size()==3);
++  for (unsigned i=0;i<3;++i) {
++    const auto &t=logTransfers[i];
++    assert(t.write && t.fua && t.lba==8192+32*i && t.blocks==(i==2?1U:32U));
++  }
++  assert(ufs_test_free_slots()==freeBefore && __atomic_load_n(&gSlotsBusy,__ATOMIC_RELAXED)==0);
++  testDmaAddress=nullptr;
++  puts("PASS: zero-copy PRDT limits, DMA revalidation, read/write splitting, FUA and slot balance");
++}
++
+ int main()
+ {
+   reset(); assert(ufs_test_nop()==0);
+@@ -104,7 +224,7 @@
+   std::array<uint8_t,131072> out;
+   assert(ufs_test_read(0,1,32,out.data())==0);
+   assert(std::all_of(out.begin(),out.end(),[](uint8_t x){return x==0x7b;}));
+-  assert(dataAcquired && gStagedCommands==1 && gDirectCommands==0);   // the host model has no zero copy
++  assert(dataAcquired && gStagedCommands==1 && gDirectCommands==0);   // no direct mapping supplied for this request
+   assert(gSlotOpcode[lastSlot]==0x28 && std::all_of(std::begin(gSlotIssuedAt),std::end(gSlotIssuedAt),[](uint64_t t){return t==0;}));
+   assert(*reinterpret_cast<uint32_t *>(device.data()+20)==8);
+   assert(*reinterpret_cast<uint32_t *>(device.data()+4096+1024+4)==8);
+@@ -177,6 +297,7 @@
+   reset(); ufs_test_slots(1); assert(ufs_test_slot_count()==1 && ufs_test_free_slots()==1);
+   assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0 && ufs_test_free_slots()==1);
+   ufs_test_panic(); assert(ufs_test_read(0,1,1,out.data())==0 && lastSlot==0);
++  testPrdt();
+   puts("PASS: command slots: per-slot entry, descriptor, tag and data; pool; busy and task-set-full retries; panic slot; one-slot fallback");
+   puts("PASS: actual command/queue path; malformed DMA responses, bounds, short reads, sense, quarantine, queue refusal and full-width DMA");
+ }

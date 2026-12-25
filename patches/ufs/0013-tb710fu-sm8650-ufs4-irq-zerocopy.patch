@@ -38,7 +38,7 @@ index 4560ea7..e9dcbd4 100644
    // A stale read after a migration only moves the switch to sleeping by one pause.
    const bool preemptPending = canBlock && (*ast_pending () & AST_PREEMPTION) != 0;
 -  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, gSpinTicks);
-+  const uint64_t effSpinTicks = (__atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED) >= 6U) ? 0ULL : gSpinTicks;
++  const uint64_t effSpinTicks = (__atomic_load_n (&gSlotsBusy, __ATOMIC_RELAXED) >= 3U) ? 0ULL : gSpinTicks;
 +  const UfsWaitStep step = ufsWaitStep (gWaitMode, hostInterruptMode (), canBlock, preemptPending, now - started, effSpinTicks);
    if (step == UfsWaitStep::Spin) {
      __builtin_arm_wfe ();

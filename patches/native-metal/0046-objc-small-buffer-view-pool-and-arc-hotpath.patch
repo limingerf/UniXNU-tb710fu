@@ -1,0 +1,472 @@
+Subject: [TB710FU] Add fenced small-buffer view pool and __unsafe_unretained draw helpers
+
+Recycle retired <=64 KiB NMV2SmallBufferSlab Rust view tokens in power-of-2
+buckets gated by lock-free nm_v2_device_fence_state(), bypassing global
+DeviceInner mutex contention in nm_v2_resource_create_view/destroy_ex
+(kill switch: NATIVE_METAL_DISABLE_SMALL_BUF_VIEW_POOL=1). Also mark hot
+per-draw ObjC++ static helper parameters __unsafe_unretained to avoid redundant
+ARC objc_retain/objc_release traffic in nm_v2_pack_ubo_or_stage and siblings.
+
+Origin-Commit: d3e08794c05c207106bf0d8666fc8c031d2db595
+Upstream-Ref: UniXNU/NativeMetal@24d15979cf470f90b312c2c5db42f41a80638e0b
+
+Preserve the optional XR10 board hooks between the helper definitions.
+The pool checks the purge history recorded by patch 0044 at deallocation.
+
+--- a/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
++++ b/objc/NativeAdrenoMetalV2/NativeAdrenoMetalV2.mm
+@@ -2193,6 +2193,35 @@
+     uint64_t size;
+ };
+ 
++struct NMV2RecycledSmallBufView {
++    NMV2SmallBufferSlab *slab;
++    NmV2ResourceInfo res;
++    uint64_t offset;
++    uint64_t allocSize;
++    uint64_t retireFence;
++    uint64_t idleDeadlineNs;
++};
++
++static constexpr uint32_t kNMV2SmallBufViewBuckets = 9u; // 256B..64KiB power-of-2 buckets
++static constexpr size_t kNMV2SmallBufMaxRecycledPerBucket = 32u;
++static constexpr size_t kNMV2SmallBufMaxRecycledTotal = 192u;
++static constexpr uint64_t kNMV2SmallBufViewIdleNs = 3000ULL * 1000ULL * 1000ULL;
++
++static inline BOOL nm_v2_small_buf_view_pool_disabled() {
++    static const BOOL disabled = []() {
++        const char *e = getenv("NATIVE_METAL_DISABLE_SMALL_BUF_VIEW_POOL");
++        return (e && e[0] != '\0' && e[0] != '0') ? YES : NO;
++    }();
++    return disabled;
++}
++
++static inline uint32_t nm_v2_small_buf_view_bucket(uint64_t bytes) {
++    if (bytes <= kNMV2SmallBufAlign) return 0u;
++    const uint64_t v = bytes - 1ULL;
++    const uint32_t bit = 64u - (uint32_t)__builtin_clzll(v);
++    return (bit > 8u) ? (bit - 8u) : 0u;
++}
++
+ // nm03 P0-3: 256 KiB append-only IR3 shader binary slab (256B aligned, <=64 KiB shaders).
+ static constexpr uint64_t kNMV2ShaderSlabBytes = 256ULL * 1024ULL;
+ static constexpr uint64_t kNMV2ShaderSlabAlign = 256ULL;
+@@ -3264,6 +3293,9 @@
+     NSMutableArray<NMV2SmallBufferSlab *> *_idleSmallBufSlabs;
+     std::vector<NMV2PendingSmallSlice> _pendingSmallBufSlices;
+     std::atomic<bool> _hasPendingSmallSlices;
++    std::deque<NMV2RecycledSmallBufView> _recycledSmallBufViews[kNMV2SmallBufViewBuckets];
++    size_t _recycledSmallBufViewCount;
++    std::atomic<bool> _hasRecycledSmallBufViews;
+     NMV2ShaderBinarySlab *_curShaderSlab;
+     NMV2StateSegmentSlab *_curSdsSlab; // nm04a Pillar 2: protected by _smallBufLock
+     std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> _sdsDedup;
+@@ -3423,6 +3455,15 @@
+ - (void)_reapPendingSmallBufSlices;
+ - (uint64_t)_trimIdleSmallBufferSlabsAtNs:(uint64_t)nowNs;
+ - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted;
++- (BOOL)_popRecycledSmallBufViewBucket:(uint32_t)bucket
++                               outSlab:(NMV2SmallBufferSlab *__autoreleasing *)outSlab
++                                outRes:(NmV2ResourceInfo *)outRes
++                             outOffset:(uint64_t *)outOffset
++                          outAllocSize:(uint64_t *)outAllocSize;
++- (BOOL)_recycleSmallBufViewSlab:(NMV2SmallBufferSlab *)slab
++                             res:(const NmV2ResourceInfo &)res
++                          offset:(uint64_t)offset
++                       allocSize:(uint64_t)allocSize;
+ - (void)_releaseIdleShaderAndSdsSlabs;
+ - (void)_trimShaderCachesForPressure:(BOOL)force;
+ - (BOOL)_allocShaderBinaryBytes:(uint64_t)codeBytes
+@@ -5217,9 +5258,142 @@
+     return 0ULL;
+ }
+ 
++- (void)_destroyRecycledSmallBufViews:(std::vector<NMV2RecycledSmallBufView> &)views
++                         returnSlices:(BOOL)returnSlices {
++    if (views.empty()) return;
++    for (NMV2RecycledSmallBufView &v : views) {
++        uint32_t stCode = NM_V2_DESTROY_FREED;
++        if (_dev && v.res.token_id != 0) {
++            (void)nm_v2_resource_destroy_ex(_dev, v.res.token_id, v.res.token_generation,
++                                            v.res.token_kind, v.res.token_flags, &stCode);
++        }
++        if (returnSlices && v.slab) {
++            if (stCode == NM_V2_DESTROY_FREED) {
++                [self _returnSmallBufferSliceToSlab:v.slab offset:v.offset size:v.allocSize];
++            } else {
++                [self _deferSmallBufferSliceRetireSlab:v.slab res:v.res offset:v.offset size:v.allocSize];
++            }
++        }
++        v.slab = nil;
++    }
++    views.clear();
++}
++
++- (BOOL)_popRecycledSmallBufViewBucket:(uint32_t)bucket
++                               outSlab:(NMV2SmallBufferSlab *__autoreleasing *)outSlab
++                                outRes:(NmV2ResourceInfo *)outRes
++                             outOffset:(uint64_t *)outOffset
++                          outAllocSize:(uint64_t *)outAllocSize {
++    if (!_hasRecycledSmallBufViews.load(std::memory_order_acquire) || !_dev ||
++        bucket >= kNMV2SmallBufViewBuckets) {
++        return NO;
++    }
++    uint64_t subFence = 0ULL;
++    uint64_t compFence = 0ULL;
++    if (nm_v2_device_fence_state(_dev, &subFence, &compFence) != NM_V2_OK) {
++        return NO;
++    }
++    NMV2SmallBufferSlab *chosenSlab = nil;
++    NmV2ResourceInfo chosenRes{};
++    uint64_t chosenOff = 0ULL;
++    uint64_t chosenSz = 0ULL;
++    BOOL hit = NO;
++    NMV2_LOCK_RAW(_smallBufLock) {
++        if (!_smallBufClosing) {
++            auto &q = _recycledSmallBufViews[bucket];
++            if (!q.empty()) {
++                const NMV2RecycledSmallBufView &front = q.front();
++                if (front.slab && front.slab->_epoch == _smallBufEpoch &&
++                    front.res.token_id != 0 && front.res.cpu_ptr != nullptr &&
++                    front.retireFence <= compFence) {
++                    chosenSlab = front.slab;
++                    chosenRes = front.res;
++                    chosenOff = front.offset;
++                    chosenSz = front.allocSize;
++                    q.pop_front();
++                    if (_recycledSmallBufViewCount > 0) --_recycledSmallBufViewCount;
++                    if (_recycledSmallBufViewCount == 0) {
++                        _hasRecycledSmallBufViews.store(false, std::memory_order_release);
++                    }
++                    hit = YES;
++                }
++            }
++        }
++    }
++    if (!hit) return NO;
++    if (outSlab) *outSlab = chosenSlab;
++    if (outRes) *outRes = chosenRes;
++    if (outOffset) *outOffset = chosenOff;
++    if (outAllocSize) *outAllocSize = chosenSz;
++    return YES;
++}
++
++- (BOOL)_recycleSmallBufViewSlab:(NMV2SmallBufferSlab *)slab
++                             res:(const NmV2ResourceInfo &)res
++                          offset:(uint64_t)offset
++                       allocSize:(uint64_t)allocSize {
++    if (!_dev || !slab || res.token_id == 0 || !res.cpu_ptr ||
++        allocSize < kNMV2SmallBufAlign || allocSize > kNMV2SmallBufMaxAllocBytes) {
++        return NO;
++    }
++    const uint32_t bucket = nm_v2_small_buf_view_bucket(allocSize);
++    if (bucket >= kNMV2SmallBufViewBuckets || allocSize != (kNMV2SmallBufAlign << bucket)) {
++        return NO;
++    }
++    uint64_t subFence = 0ULL;
++    uint64_t compFence = 0ULL;
++    if (nm_v2_device_fence_state(_dev, &subFence, &compFence) != NM_V2_OK) {
++        return NO;
++    }
++    const uint64_t nowNs = nm_v2_uptime_ns();
++    const uint64_t deadlineNs = (nowNs <= UINT64_MAX - kNMV2SmallBufViewIdleNs)
++        ? (nowNs + kNMV2SmallBufViewIdleNs) : UINT64_MAX;
++    BOOL stored = NO;
++    BOOL scheduleSweep = NO;
++    NMV2_LOCK_RAW(_smallBufLock) {
++        if (!_smallBufClosing && slab->_epoch == _smallBufEpoch &&
++            _recycledSmallBufViewCount < kNMV2SmallBufMaxRecycledTotal &&
++            _recycledSmallBufViews[bucket].size() < kNMV2SmallBufMaxRecycledPerBucket) {
++            const bool wasEmpty = (_recycledSmallBufViewCount == 0);
++            _recycledSmallBufViews[bucket].push_back(
++                NMV2RecycledSmallBufView{slab, res, offset, allocSize, subFence, deadlineNs});
++            ++_recycledSmallBufViewCount;
++            _hasRecycledSmallBufViews.store(true, std::memory_order_release);
++            stored = YES;
++            scheduleSweep = wasEmpty ? YES : NO;
++        }
++    }
++    if (scheduleSweep) {
++        [self _scheduleIoSurfaceSweepForDeadlineNs:deadlineNs];
++    }
++    return stored;
++}
++
+ - (uint64_t)_trimIdleSmallBufferSlabsAtNs:(uint64_t)nowNs {
+     [self _reapPendingSmallBufSlices];
+     uint64_t next = UINT64_MAX;
++    std::vector<NMV2RecycledSmallBufView> expiredViews;
++    if (_hasRecycledSmallBufViews.load(std::memory_order_acquire)) {
++        NMV2_LOCK_RAW(_smallBufLock) {
++            if (!_smallBufClosing) {
++                for (uint32_t b = 0u; b < kNMV2SmallBufViewBuckets; ++b) {
++                    auto &q = _recycledSmallBufViews[b];
++                    while (!q.empty() && q.front().idleDeadlineNs <= nowNs) {
++                        expiredViews.push_back(std::move(q.front()));
++                        q.pop_front();
++                        if (_recycledSmallBufViewCount > 0) --_recycledSmallBufViewCount;
++                    }
++                    if (!q.empty() && q.front().idleDeadlineNs < next) {
++                        next = q.front().idleDeadlineNs;
++                    }
++                }
++                if (_recycledSmallBufViewCount == 0) {
++                    _hasRecycledSmallBufViews.store(false, std::memory_order_release);
++                }
++            }
++        }
++        [self _destroyRecycledSmallBufViews:expiredViews returnSlices:YES];
++    }
+     // Keep a strong reference across removal. Slab dealloc may enter the backend.
+     __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *retired = nil;
+     NMV2_LOCK_RAW(_smallBufLock) {
+@@ -5227,7 +5401,7 @@
+         NSUInteger n = 0;
+         for (NMV2SmallBufferSlab *s in _idleSmallBufSlabs) {
+             if (s->_idleDeadlineNs > nowNs) {
+-                next = s->_idleDeadlineNs;
++                if (s->_idleDeadlineNs < next) next = s->_idleDeadlineNs;
+                 break;
+             }
+             ++n;
+@@ -5427,11 +5601,21 @@
+ }
+ 
+ - (void)_purgeSmallBufferSlabsForFault:(BOOL)faulted {
++    std::vector<NMV2RecycledSmallBufView> drainedViews;
+     __attribute__((objc_precise_lifetime)) NSArray<NMV2SmallBufferSlab *> *evicted = nil;
+     __attribute__((objc_precise_lifetime)) NMV2ShaderBinarySlab *oldShaderSlab = nil;
+     __attribute__((objc_precise_lifetime)) NMV2StateSegmentSlab *oldSdsSlab = nil;
+     std::unordered_multimap<uint64_t, NMV2SdsCacheEntry> oldSdsDedup;
+     NMV2_LOCK_RAW(_smallBufLock) {
++        for (uint32_t b = 0u; b < kNMV2SmallBufViewBuckets; ++b) {
++            auto &q = _recycledSmallBufViews[b];
++            while (!q.empty()) {
++                drainedViews.push_back(std::move(q.front()));
++                q.pop_front();
++            }
++        }
++        _recycledSmallBufViewCount = 0;
++        _hasRecycledSmallBufViews.store(false, std::memory_order_release);
+         if (faulted) {
+             _smallBufEpoch += 1ULL;
+             _smallBufEpochAtomic.store(_smallBufEpoch, std::memory_order_release);
+@@ -5446,6 +5630,7 @@
+             [_idleSmallBufSlabs removeAllObjects];
+         }
+     }
++    [self _destroyRecycledSmallBufViews:drainedViews returnSlices:!faulted];
+     oldSdsDedup.clear();
+     oldSdsSlab = nil;
+     evicted = nil;
+@@ -9387,6 +9572,16 @@
+         _smallBufEpochAtomic.store(_smallBufEpoch, std::memory_order_release);
+         pendingSmall.swap(_pendingSmallBufSlices);
+         _hasPendingSmallSlices.store(false, std::memory_order_release);
++        for (uint32_t b = 0u; b < kNMV2SmallBufViewBuckets; ++b) {
++            auto &q = _recycledSmallBufViews[b];
++            while (!q.empty()) {
++                NMV2RecycledSmallBufView &rv = q.front();
++                pendingSmall.push_back(NMV2PendingSmallSlice{rv.slab, rv.res, rv.offset, rv.allocSize});
++                q.pop_front();
++            }
++        }
++        _recycledSmallBufViewCount = 0;
++        _hasRecycledSmallBufViews.store(false, std::memory_order_release);
+         droppedActiveSlabs = [_activeSmallBufSlabs copy];
+         [_activeSmallBufSlabs removeAllObjects];
+         droppedIdleSlabs = [_idleSmallBufSlabs copy];
+@@ -9559,7 +9754,7 @@
+ static constexpr uint32_t kNMV2GlSelBrokerUnreg = 22u;
+ static constexpr uint32_t kNMV2GlMaxDrawableDim = 16384u;
+ 
+-static inline NMV2DeviceState *nm_v2_state(id device);
++static inline NMV2DeviceState *nm_v2_state(__unsafe_unretained id device);
+ 
+ static mach_port_t nm_v2_iosurface_create_mach_port_no_usecount(IOSurfaceRef surf) {
+     if (!surf) return MACH_PORT_NULL;
+@@ -9879,7 +10074,7 @@
+ }
+ @end
+ 
+-static inline NMV2DeviceState *nm_v2_state(id device) {
++static inline NMV2DeviceState *nm_v2_state(__unsafe_unretained id device) {
+     if (!device) return nil;
+     return (NMV2DeviceState *)objc_getAssociatedObject(device, &kNMV2DeviceStateKey);
+ }
+@@ -9899,13 +10094,13 @@
+ #define NM_V2_XR10_EVENT(...) ((void)0)
+ #endif
+ 
+-static inline NmV2Device *nm_v2_dev_ptr(id device, NMV2BackendBox *box) {
++static inline NmV2Device *nm_v2_dev_ptr(__unsafe_unretained id device, __unsafe_unretained NMV2BackendBox *box) {
+     if (box && box->_dev) return box->_dev;
+     NMV2DeviceState *st = nm_v2_state(device);
+     return (st && st->_dev) ? st->_dev : nullptr;
+ }
+ 
+-static inline uint32_t nm_v2_state_chip_id(NMV2DeviceState *st) {
++static inline uint32_t nm_v2_state_chip_id(__unsafe_unretained NMV2DeviceState *st) {
+     return (st && st->_devInfo.chip_id) ? st->_devInfo.chip_id : NM_ADRENO740_CHIP_ID;
+ }
+ 
+@@ -14492,27 +14687,42 @@
+     NmV2Device *dev = nm_v2_dev_ptr(_device, _backendBox);
+     uint32_t hostDestroyStatus = NM_V2_DESTROY_FREED;
+     if (_smallSlab) {
+-        // nm03 P0-3: Dual-gate small-buffer slab slice teardown (ObjC dealloc + 0-trap status-page retire).
+-        const NmV2ResourceInfo savedRes = _res;
+-        uint32_t sliceDestroyStatus = NM_V2_DESTROY_FREED;
+-        if (dev && _res.token_id != 0) {
+-            (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
+-                                            _res.token_kind, _res.token_flags, &sliceDestroyStatus);
+-            _res.token_id = 0;
++        BOOL recycled = NO;
++        if (!nm_v2_small_buf_view_pool_disabled() && dev && st && _res.token_id != 0 &&
++            !_everPurgeable.load(std::memory_order_acquire) && !_backingPurged &&
++            _childViewPinCount == 0u && !_hasChildView.load(std::memory_order_acquire) &&
++            _physRange.byteExtent == 0ULL && !_gpuEverWritten.load(std::memory_order_acquire)) {
++            recycled = [st _recycleSmallBufViewSlab:_smallSlab
++                                                res:_res
++                                             offset:_smallSliceOffset
++                                          allocSize:_smallSliceAllocSize];
+         }
+-        if (st) {
+-            if (sliceDestroyStatus == NM_V2_DESTROY_FREED) {
+-                [st _returnSmallBufferSliceToSlab:_smallSlab
+-                                           offset:_smallSliceOffset
+-                                             size:_smallSliceAllocSize];
+-            } else {
+-                [st _deferSmallBufferSliceRetireSlab:_smallSlab
+-                                                 res:savedRes
+-                                              offset:_smallSliceOffset
+-                                                size:_smallSliceAllocSize];
++        if (recycled) {
++            _res.token_id = 0;
++            _smallSlab = nil;
++        } else {
++            // nm03 P0-3: Dual-gate small-buffer slab slice teardown (ObjC dealloc + 0-trap status-page retire).
++            const NmV2ResourceInfo savedRes = _res;
++            uint32_t sliceDestroyStatus = NM_V2_DESTROY_FREED;
++            if (dev && _res.token_id != 0) {
++                (void)nm_v2_resource_destroy_ex(dev, _res.token_id, _res.token_generation,
++                                                _res.token_kind, _res.token_flags, &sliceDestroyStatus);
++                _res.token_id = 0;
+             }
++            if (st) {
++                if (sliceDestroyStatus == NM_V2_DESTROY_FREED) {
++                    [st _returnSmallBufferSliceToSlab:_smallSlab
++                                               offset:_smallSliceOffset
++                                                 size:_smallSliceAllocSize];
++                } else {
++                    [st _deferSmallBufferSliceRetireSlab:_smallSlab
++                                                     res:savedRes
++                                                  offset:_smallSliceOffset
++                                                    size:_smallSliceAllocSize];
++                }
++            }
++            _smallSlab = nil;
+         }
+-        _smallSlab = nil;
+     } else if (_noCopyRoot) {
+         // nm03 P0-2: Shared 16 KiB-aligned noCopy host import root. Always destroy our view token
+         // first (waiting if GPU-dirty/in-flight), then decrement root refcount (freeing kernel BO
+@@ -18409,12 +18619,12 @@
+                                                              size_t allocBytes, BOOL zeroInit) {
+     return nm_v2_alloc_pooled_staging_bo_state(nm_v2_state(device), initBytes, byteLen, allocBytes, zeroInit);
+ }
+-static inline NMV2DeviceState *nm_v2_cb_device_state(NMV2CommandBuffer *cb) {
++static inline NMV2DeviceState *nm_v2_cb_device_state(__unsafe_unretained NMV2CommandBuffer *cb) {
+     if (!cb) return nil;
+     return cb->_deviceState ? cb->_deviceState : nm_v2_state(cb->_device);
+ }
+ 
+-static inline uint64_t nm_v2_buffer_root_token(NMV2Buffer *buf) {
++static inline uint64_t nm_v2_buffer_root_token(__unsafe_unretained NMV2Buffer *buf) {
+     if (!buf) return 0ULL;
+     if (buf->_heap && buf->_heap->_res.token_id != 0ULL) return buf->_heap->_res.token_id;
+     if (buf->_iosurfaceRoot && buf->_iosurfaceRoot->_res.token_id != 0ULL) return buf->_iosurfaceRoot->_res.token_id;
+@@ -18438,7 +18648,7 @@
+     return NO;
+ }
+ 
+-static inline uint64_t nm_v2_texture_root_token(NMV2Texture *tex) {
++static inline uint64_t nm_v2_texture_root_token(__unsafe_unretained NMV2Texture *tex) {
+     NMV2Texture *cur = tex;
+     for (uint32_t depth = 0; cur && depth < 16u; ++depth) {
+         if (cur->_parentBuffer) return nm_v2_buffer_root_token(cur->_parentBuffer);
+@@ -18466,7 +18676,7 @@
+ 
+ // Collects `[buf->_res.token_id, childViewToks...]` for provably disjoint `_smallSlab` buffer
+ // slices (never nested inside `NMV2_LOCK(cb)`). Returns 0 to fall back to full root-BO aliasing.
+-static inline uint32_t nm_v2_buffer_collect_disjoint_tokens(NMV2Buffer *buf, uint64_t outToks[9]) {
++static inline uint32_t nm_v2_buffer_collect_disjoint_tokens(__unsafe_unretained NMV2Buffer *buf, uint64_t outToks[9]) {
+     if (!buf || !buf->_smallSlab || buf->_heap || buf->_iosurface ||
+         buf->_physRange.byteExtent != 0ULL || buf->_res.token_id == 0ULL) {
+         return 0u;
+@@ -18672,8 +18882,8 @@
+ // D2-P0.2 / #354 #1: Metal allows 4B/8B-aligned constant buffer offsets (e.g. QuartzCore/AppKit
+ // sub-allocated uniform rings), while Adreno 740 bindless UBO descriptors require 16B alignment.
+ // When `(va & 15) != 0` and the buffer is CPU-mapped, stage into a 16B-aligned CB data arena slice!
+-static NmEmitStatus nm_v2_pack_ubo_or_stage(NMV2CommandBuffer *cmdBuf,
+-                                            NMV2Buffer *buf,
++static NmEmitStatus nm_v2_pack_ubo_or_stage(__unsafe_unretained NMV2CommandBuffer *cmdBuf,
++                                            __unsafe_unretained NMV2Buffer *buf,
+                                             uint64_t offset,
+                                             uint64_t sz,
+                                             uint32_t *outSlotDwords,
+@@ -39326,20 +39536,43 @@
+     // nm03 P0-3: Sub-allocate owned small buffers (<= 64 KiB) from 256 KiB slabs (256B aligned)
+     // to eliminate BO_ALLOC kernel churn, 16 KiB page bloat, and IOConnectMapMemory64 explosion.
+     if ((uint64_t)length <= kNMV2SmallBufMaxAllocBytes) {
+-        const uint64_t allocBytes =
+-            ((uint64_t)length + (kNMV2SmallBufAlign - 1ULL)) & ~(kNMV2SmallBufAlign - 1ULL);
++        const BOOL useViewPool = !nm_v2_small_buf_view_pool_disabled();
++        const uint32_t viewBucket = useViewPool ? nm_v2_small_buf_view_bucket((uint64_t)length) : 0u;
++        const uint64_t allocBytes = (useViewPool && viewBucket < kNMV2SmallBufViewBuckets)
++            ? (kNMV2SmallBufAlign << viewBucket)
++            : (((uint64_t)length + (kNMV2SmallBufAlign - 1ULL)) & ~(kNMV2SmallBufAlign - 1ULL));
+         uint64_t sliceOff = 0ULL;
+         BOOL isFresh = NO;
+-        NMV2SmallBufferSlab *slab = [st _allocSmallBufferSliceBytes:allocBytes
+-                                                          outOffset:&sliceOff
+-                                                           outFresh:&isFresh];
++        NMV2SmallBufferSlab *slab = nil;
++        NmV2ResourceInfo viewInfo{};
++        int32_t vrc = NM_V2_ERR_BACKEND;
++        BOOL fromViewPool = NO;
++        if (useViewPool && viewBucket < kNMV2SmallBufViewBuckets) {
++            uint64_t recAllocSize = 0ULL;
++            if ([st _popRecycledSmallBufViewBucket:viewBucket
++                                           outSlab:&slab
++                                            outRes:&viewInfo
++                                         outOffset:&sliceOff
++                                      outAllocSize:&recAllocSize] &&
++                slab && viewInfo.token_id != 0 && viewInfo.cpu_ptr && recAllocSize == allocBytes) {
++                vrc = NM_V2_OK;
++                isFresh = NO;
++                fromViewPool = YES;
++            }
++        }
++        if (!fromViewPool) {
++            slab = [st _allocSmallBufferSliceBytes:allocBytes
++                                         outOffset:&sliceOff
++                                          outFresh:&isFresh];
++        }
+         if (slab && slab->_res.token_id != 0) {
+-            NmV2ResourceInfo viewInfo{};
+-            const int32_t vrc = nm_v2_resource_create_view(
+-                st->_dev, slab->_res.token_id, slab->_res.token_generation,
+-                slab->_res.token_kind, slab->_res.token_flags,
+-                NM_RES_BUFFER, sliceOff, allocBytes,
+-                NM_FMT_NONE, (uint32_t)allocBytes, 1u, (uint32_t)allocBytes, &viewInfo);
++            if (!fromViewPool) {
++                vrc = nm_v2_resource_create_view(
++                    st->_dev, slab->_res.token_id, slab->_res.token_generation,
++                    slab->_res.token_kind, slab->_res.token_flags,
++                    NM_RES_BUFFER, sliceOff, allocBytes,
++                    NM_FMT_NONE, (uint32_t)allocBytes, 1u, (uint32_t)allocBytes, &viewInfo);
++            }
+             if (vrc == NM_V2_OK && viewInfo.token_id != 0 && viewInfo.cpu_ptr) {
+                 if (pointer) {
+                     memcpy(viewInfo.cpu_ptr, pointer, length);

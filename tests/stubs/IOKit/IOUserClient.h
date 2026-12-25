@@ -38,8 +38,12 @@ enum {
     kIOReturnTimeout = -8,
 };
 
+#define kIOClientPrivilegeAdministrator "administrator"
+#define kIOUserClientDefaultLockingKey "IOUserClientDefaultLocking"
+
 class IOUserClient : public IOService {
 public:
+    static IOReturn clientHasPrivilege(task_t securityToken, const char *privilegeName);
     virtual bool initWithTask(task_t owningTask, void *securityID, UInt32 type);
     virtual bool start(IOService *provider);
     virtual void stop(IOService *provider);

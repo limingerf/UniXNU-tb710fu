@@ -1030,8 +1030,8 @@ seed_preferred_order(proc_t p, user_addr_t scratch)
     memcpy(insert, open_tag, used);
     for (size_t i = 0; i < ssid_len; ++i) {
         const unsigned char c = (unsigned char)ssid[i];
-        if (c < ' ' || c > '~') {
-            printf("TB710FU boot-policy: saved Wi-Fi name is outside the supported ASCII range\n");
+        if (c < ' ' || c == 0x7f) {
+            printf("TB710FU boot-policy: saved Wi-Fi name contains control byte 0x%02x\n", c);
             return;
         }
         const char *entity = c == '&' ? "&amp;" : c == '<' ? "&lt;" : c == '>' ? "&gt;" : NULL;
@@ -1063,11 +1063,11 @@ seed_preferred_order(proc_t p, user_addr_t scratch)
     printf("TB710FU boot-policy: preferred Wi-Fi network \"%s\" added to the airport order\n", ssid);
 }
 
-// LoginWindow only powers the controller. In the user's session give bluetoothd
-// time to restore its paired list, then page paired Classic HID keyboards and
-// pointers (both at login and after mid-session keyboard sleep/power-cycle).
-// When all paired Classic HID devices are already connected, sleep 12 s with
-// zero HCI traffic. Never initiate pairing from here.
+// LoginWindow only powers the controller. In the user's session run an event-driven
+// NSRunLoop (wake, unlock, BT power-on, device disconnect) with bounded exponential
+// backoff. Only page paired keyboards and pointing devices. Leave gamepad
+// and audio profile setup to bluetoothd, a bare ACL does not open HID channels.
+// Limit each timer tick to a single synchronous page and rotate failed targets.
 static const char bt_power_agent_plist[] =
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
     "<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -1082,32 +1082,73 @@ static const char bt_power_agent_plist[] =
     "'ObjC.import(\"IOBluetooth\"); ObjC.bindFunction(\"IOBluetoothPreferenceSetControllerPowerState\",[\"void\",[\"int\"]]); $.IOBluetoothPreferenceSetControllerPowerState(1);'\n"
     "[ \"$(/usr/bin/id -u)\" != 0 ] || exit 0\n"
     "exec /usr/bin/osascript -l JavaScript -e '\n"
+    "ObjC.import(\"Foundation\");\n"
+    "ObjC.import(\"AppKit\");\n"
     "ObjC.import(\"IOBluetooth\");\n"
-    "var waits = [2, 5, 10], pass = 0, waitSec = waits[0];\n"
-    "for (;;) {\n"
-    "  delay(waitSec);\n"
-    "  var host = $.IOBluetoothHostController.defaultController;\n"
-    "  if (!host || host.powerState !== 1) {\n"
-    "    waitSec = pass &lt; waits.length - 1 ? waits[++pass] : 15;\n"
-    "    continue;\n"
-    "  }\n"
-    "  var paired = $.IOBluetoothDevice.pairedDevices;\n"
-    "  var anyMissing = false;\n"
-    "  if (paired) {\n"
-    "    var timeout = pass &lt; waits.length ? 0x2000 : 0x1000;\n"
-    "    for (var i = 0; i &lt; paired.count; ++i) {\n"
-    "      var dev = paired.objectAtIndex(i), cod = dev.classOfDevice;\n"
-    "      if ((cod &amp; 0x1f00) !== 0x0500 || !(cod &amp; 0xc0)) continue;\n"
-    "      var addr = ObjC.unwrap(dev.addressString);\n"
-    "      if (!addr || !dev.isPaired) continue;\n"
-    "      if (host.powerState !== 1) break;\n"
-    "      if (dev.isConnected) continue;\n"
-    "      anyMissing = true;\n"
-    "      dev.openConnectionWithPageTimeoutAuthenticationRequired($(), timeout, true);\n"
+    "var waits = [2, 5, 10, 20, 40, 80], step = 0, timer = null, hooked = {}, cursor = 0;\n"
+    "function isTarget(dev) {\n"
+    "  var cod = dev.classOfDevice || 0;\n"
+    "  return (cod &amp; 0x1f00) === 0x0500 &amp;&amp; (cod &amp; 0xc0) !== 0;\n"
+    "}\n"
+    "function watch(dev) {\n"
+    "  var addr = ObjC.unwrap(dev.addressString);\n"
+    "  if (!addr || hooked[addr]) return;\n"
+    "  try { hooked[addr] = dev.registerForDisconnectNotificationSelector(agent, \"onDisconnect:fromDevice:\"); } catch (e) {}\n"
+    "}\n"
+    "function schedule(sec) {\n"
+    "  if (timer) { timer.invalidate; timer = null; }\n"
+    "  timer = $.NSTimer.scheduledTimerWithTimeIntervalTargetSelectorUserInfoRepeats(sec, agent, \"onTick:\", $(), false);\n"
+    "}\n"
+    "function kick() { step = 1; schedule(waits[0]); }\n"
+    "ObjC.registerSubclass({\n"
+    "  name: \"TB710FUBtReconnect\",\n"
+    "  superclass: \"NSObject\",\n"
+    "  methods: {\n"
+    "    \"onWake:\": { types: [\"void\", [\"id\"]], implementation: function() { kick(); } },\n"
+    "    \"onConnect:device:\": { types: [\"void\", [\"id\", \"id\"]], implementation: function(n, dev) { if (dev &amp;&amp; isTarget(dev)) watch(dev); } },\n"
+    "    \"onDisconnect:fromDevice:\": { types: [\"void\", [\"id\", \"id\"]], implementation: function(n, dev) { if (dev) delete hooked[ObjC.unwrap(dev.addressString)]; kick(); } },\n"
+    "    \"onTick:\": {\n"
+    "      types: [\"void\", [\"id\"]],\n"
+    "      implementation: function() {\n"
+    "        timer = null;\n"
+    "        var host = $.IOBluetoothHostController.defaultController;\n"
+    "        if (!host || host.powerState !== 1) {\n"
+    "          schedule(step &lt; waits.length ? waits[step++] : 60);\n"
+    "          return;\n"
+    "        }\n"
+    "        var paired = $.IOBluetoothDevice.pairedDevices;\n"
+    "        var missing = [];\n"
+    "        if (paired) {\n"
+    "          for (var i = 0; i &lt; paired.count; ++i) {\n"
+    "            var dev = paired.objectAtIndex(i);\n"
+    "            if (!isTarget(dev) || !dev.isPaired) continue;\n"
+    "            var addr = ObjC.unwrap(dev.addressString);\n"
+    "            if (!addr) continue;\n"
+    "            if (dev.isConnected) { watch(dev); continue; }\n"
+    "            delete hooked[addr];\n"
+    "            missing.push(dev);\n"
+    "          }\n"
+    "        }\n"
+    "        if (!missing.length) { step = 0; return; }\n"
+    "        if (host.powerState === 1) {\n"
+    "          var next = missing[cursor++ % missing.length];\n"
+    "          try { next.openConnectionWithPageTimeoutAuthenticationRequired($(), 0x0800, true); } catch (e) {}\n"
+    "          if (next.isConnected) { watch(next); if (missing.length === 1) { step = 0; return; } }\n"
+    "        }\n"
+    "        schedule(step &lt; waits.length ? waits[step++] : 300);\n"
+    "      }\n"
     "    }\n"
     "  }\n"
-    "  waitSec = pass &lt; waits.length - 1 ? waits[++pass] : (anyMissing ? 6 : 12);\n"
-    "}'</string>\n"
+    "});\n"
+    "var agent = $.TB710FUBtReconnect.alloc.init;\n"
+    "$.NSRunLoop.currentRunLoop.addPortForMode($.NSPort.port, $.NSDefaultRunLoopMode);\n"
+    "try { var connectObserver = $.IOBluetoothDevice.registerForConnectNotificationsSelector(agent, \"onConnect:device:\"); } catch (e) {}\n"
+    "try { $.NSWorkspace.sharedWorkspace.notificationCenter.addObserverSelectorNameObject(agent, \"onWake:\", $.NSWorkspaceDidWakeNotification, $()); } catch (e) {}\n"
+    "try { $.NSDistributedNotificationCenter.defaultCenter.addObserverSelectorNameObject(agent, \"onWake:\", $(\"com.apple.screenIsUnlocked\"), $()); } catch (e) {}\n"
+    "try { $.NSNotificationCenter.defaultCenter.addObserverSelectorNameObject(agent, \"onWake:\", $(\"IOBluetoothHostControllerPoweredOnNotification\"), $()); } catch (e) {}\n"
+    "kick();\n"
+    "$.NSRunLoop.currentRunLoop.run;'\n"
+    "</string>\n"
     "</array>\n"
     "<key>RunAtLoad</key><true/>\n"
     "</dict></plist>\n";
@@ -1135,6 +1176,7 @@ install_bt_power_agent(proc_t p, user_addr_t scratch)
 }
 
 volatile int tb710fu_watchdog_policy_status = -1;
+extern void tb710fu_cdc_notify_root_ready(void) __attribute__((weak_import));
 
 static int
 append_job(char *policy, size_t cap, const char **cursor)
@@ -1208,6 +1250,9 @@ native_boot_watchdog_policy_apply(proc_t p, user_addr_t scratch)
 
     if (!enabled && !jobs[0]) {
         tb710fu_watchdog_policy_status = 0;
+        if (tb710fu_cdc_notify_root_ready) {
+            tb710fu_cdc_notify_root_ready();
+        }
         return 0;
     }
 
@@ -1323,6 +1368,9 @@ done:
          * kernel side of the same boot argument (patch 0050) is what keeps that exit
          * from becoming a panic, so report both halves in one place. */
         printf("TB710FU boot-policy: launchd override written; kernel watchdogd exit guard armed\n");
+    }
+    if (tb710fu_cdc_notify_root_ready) {
+        tb710fu_cdc_notify_root_ready();
     }
     return error;
 }

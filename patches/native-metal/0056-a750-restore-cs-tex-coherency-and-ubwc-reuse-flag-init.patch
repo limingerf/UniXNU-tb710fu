@@ -1,0 +1,99 @@
+Subject: [TB710FU] Restore A750 CS texture UCHE/TPL1 coherency and UBWC4 reuse flag init
+
+Two regressions entered in NativeMetal f99ddcd (24d1597 -> 7b8620c) on Adreno A750:
+
+1. pm4-a740 (`ib_writer.cpp` / `emitter.cpp`): re-enabling `cs_to_cs_buf` and
+   `next_work_is_direct_compute` UCHE-only fast-sync for A750 texture hazards
+   (`resource_hints & 1u`) emits bare `CP_WAIT_FOR_IDLE` without invalidating
+   TPL1/UCHE, leaving stale 16x16 texture-cache tiles in WindowServer Liquid Glass
+   and compute-shader passes. Restore the A750 `!is_a750()` / `NM_ADRENO750_CHIP_ID`
+   texture guards from 24d1597.
+
+2. metal-plan (`resource.rs`): `redescribe_live_for_reuse()` cleared
+   `needs_ubwc_flag_init = false` even when redescribing a recycled `NO_CPU_MAP`
+   Private UBWC 4.0 BO to a new `(width, height)`. Any subsequent partial-rect,
+   scissor, compute, or `MTLLoadActionDontCare` pass then reads stale UBWC flag
+   bytes (solid-black or corrupted tiles). Set `needs_ubwc_flag_init` to
+   `layout == ImageLayout::Ubwc4` so `ensure_ubwc_flag_init` initializes the flag
+   plane on the GPU timeline (and elides in O(1) on full `MTLLoadActionClear`).
+
+--- a/cpp/pm4-a740/src/emitter.cpp
++++ b/cpp/pm4-a740/src/emitter.cpp
+@@ -1334,7 +1334,21 @@
+         for (const auto &rel : rspan) {
+             if ((rel.access_flags & 2u) != 0u &&
+                 rel.resource_index < hdr.resource_count &&
+-                resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4) {
++                (resources[rel.resource_index].layout == NM_LAYOUT_UBWC_4 ||
++                 (limits.chip_id == NM_ADRENO750_CHIP_ID &&
++                  resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
++                  resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY))) {
++                return true;
++            }
++        }
++        return false;
++    };
++    auto cs_cmd_reads_or_writes_tex = [&](uint32_t idx) -> bool {
++        const auto rspan = relocs_by_cmd[idx];
++        for (const auto &rel : rspan) {
++            if (rel.resource_index < hdr.resource_count &&
++                resources[rel.resource_index].token.kind != NM_RES_BUFFER &&
++                resources[rel.resource_index].token.kind != NM_RES_SHADER_BINARY) {
+                 return true;
+             }
+         }
+@@ -1358,7 +1372,7 @@
+                     const uint32_t rh = static_cast<uint32_t>(nc.inline_args[2] & 0xFFFFFFFFu);
+                     if ((rh & 64u) != 0u) return false;
+                     if (!a740_ubwc_uche_ok && (rh & 2u) != 0u) return false;
+-                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 8u) != 0u) return false;
++                    if (limits.chip_id == NM_ADRENO750_CHIP_ID && (rh & 1u) != 0u) return false;
+                     continue;
+                 }
+                 case NM_CMD_SIGNAL_FENCE:
+@@ -1368,7 +1382,9 @@
+                     }
+                     return false;
+                 case NM_CMD_DISPATCH_COMPUTE:
+-                    return a740_ubwc_uche_ok || !cs_cmd_touches_ubwc(j);
++                    return a740_ubwc_uche_ok ||
++                           (!cs_cmd_touches_ubwc(j) &&
++                            (limits.chip_id != NM_ADRENO750_CHIP_ID || !cs_cmd_reads_or_writes_tex(j)));
+                 default:
+                     return false;
+             }
+@@ -10502,7 +10518,7 @@
+                     !writer.in_pass() &&
+                     dst_is_sp_only_or_generic &&
+                     (res_hints & 64u) == 0u &&
+-                    (!writer.is_a750() || (res_hints & 8u) == 0u) &&
++                    (!writer.is_a750() || (res_hints & 1u) == 0u) &&
+                     (a740_ubwc_uche_ok || (res_hints & 2u) == 0u) &&
+                     (a740_ubwc_uche_ok ? writer.is_pure_uche_or_image_dirty() : writer.is_pure_uche_dirty()) &&
+                     next_work_is_direct_compute(ci)) {
+--- a/cpp/pm4-a740/src/ib_writer.cpp
++++ b/cpp/pm4-a740/src/ib_writer.cpp
+@@ -1567,9 +1567,9 @@
+            (((resource_hints & 8u) != 0u) &&
+             heap_ok_for_sp && (!dirty_non_buf || allow_a740_ubwc_uche)) ||
+            (((resource_hints & 16u) != 0u) && !dirty_non_buf))) ||
+-         (!sDisableCsTexUche &&
+-          ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
+-           (!is_a750() && heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
++         (!sDisableCsTexUche && !is_a750() &&
++          ((((resource_hints & 1u) != 0u) && ((resource_hints & 8u) == 0u) && tex_ccu_ok_for_sp) ||
++           (heap_ok_for_sp && ((resource_hints & 8u) != 0u)))));
+     if (cs_to_cs_buf) {
+         if (log_fast_sync_enabled()) {
+             record_fs_hist(src_stages, dst_stages, resource_hints, dirty_domains_, false, false, true);
+--- a/rust/metal-plan/src/resource.rs
++++ b/rust/metal-plan/src/resource.rs
+@@ -1161,7 +1161,7 @@
+         }
+         let va = entry.descriptor.gpu_addr.va;
+         let phys_size = entry.descriptor.gpu_addr.size_bytes;
+-        self.set_needs_ubwc_flag_init(token.id, false);
++        self.set_needs_ubwc_flag_init(token.id, layout == ImageLayout::Ubwc4);
+         Ok((va, phys_size))
+     }
+ 

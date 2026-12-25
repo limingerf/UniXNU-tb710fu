@@ -20,14 +20,20 @@ while IFS= read -r f; do
   esac
 done <<< "$staged_files"
 
-# 2. Block probe / legacy GPU filenames or added lines in patches/xnu/core/
+# 2. Block probe / legacy GPU filenames in patches/xnu/ and added lines in patches/xnu/ or package/
 while IFS= read -r f; do
   case "$f" in
-    patches/xnu/core/*)
+    patches/xnu/*)
       if echo "$f" | grep -Eqi '(checkpoint|probe|debug_trace|ramoops|live_log|metal2vulkan|turnip|AdrenoMetal)'; then
-        echo "PRE-COMMIT BLOCK: forbidden probe/legacy-GPU filename in patches/xnu/core/: $f" >&2
+        echo "PRE-COMMIT BLOCK: forbidden probe/legacy-GPU filename in $f" >&2
         fail=1
       fi
+      if git diff --cached -U0 -- "$f" | grep -E '^\+[^+]' | grep -Eqi '(checkpoint|debug_trace|ramoops|tb710fu_live_log|metal2vulkan|turnip|AdrenoMetal)'; then
+        echo "PRE-COMMIT BLOCK: forbidden probe/legacy-GPU token in added lines of $f" >&2
+        fail=1
+      fi
+      ;;
+    package/*)
       if git diff --cached -U0 -- "$f" | grep -E '^\+[^+]' | grep -Eqi '(checkpoint|debug_trace|ramoops|tb710fu_live_log|metal2vulkan|turnip|AdrenoMetal)'; then
         echo "PRE-COMMIT BLOCK: forbidden probe/legacy-GPU token in added lines of $f" >&2
         fail=1
@@ -36,11 +42,11 @@ while IFS= read -r f; do
   esac
 done <<< "$staged_files"
 
-# 3. Enforce STATUS.md <= 100 lines (target <= 80 lines)
+# 3. Enforce STATUS.md <= 80 lines (matches AGENTS.md and STATUS.md header)
 if echo "$staged_files" | grep -qx 'STATUS.md'; then
   lines="$(git show :STATUS.md | wc -l | tr -d ' ')"
-  if [ "$lines" -gt 100 ]; then
-    echo "PRE-COMMIT BLOCK: STATUS.md has $lines lines (hard limit: 100)" >&2
+  if [ "$lines" -gt 80 ]; then
+    echo "PRE-COMMIT BLOCK: STATUS.md has $lines lines (hard limit: 80)" >&2
     fail=1
   fi
 fi

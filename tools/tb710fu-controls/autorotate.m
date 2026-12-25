@@ -1,5 +1,8 @@
-#import <Foundation/Foundation.h>
+﻿#import <Foundation/Foundation.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <IOKit/ps/IOPowerSources.h>
+#import <IOKit/ps/IOPSKeys.h>
 #import <objc/message.h>
 #include <dlfcn.h>
 #include <sys/stat.h>
@@ -16,8 +19,12 @@ static const char *kDtwPath = "/Users/Shared/tb710fu_controls/dtw";
 static const char *kDtwReqPath = "/Users/Shared/tb710fu_controls/dtw.req";
 static const char *kPenPath = "/Users/Shared/tb710fu_controls/pen";
 static const char *kPenReqPath = "/Users/Shared/tb710fu_controls/pen.req";
+static const char *kNoSleepPath = "/Users/Shared/tb710fu_controls/nosleep";
+static const char *kNoSleepReqPath = "/Users/Shared/tb710fu_controls/nosleep.req";
 static const char *kNotifyName = "com.tb710fu.controls.changed";
 static const int kTorchDefaultMa = 80;
+
+static IOPMAssertionID gBatteryKeepAwakeID = kIOPMNullAssertionID;
 
 typedef int (*DSIsEnabledFunc)(uint32_t, bool *);
 typedef int (*DSEnableFunc)(uint32_t, bool);
@@ -147,6 +154,58 @@ static void syncPen(void) {
     }
 }
 
+static BOOL isOnBatteryPower(void) {
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return NO;
+    CFStringRef src = IOPSGetProvidingPowerSourceType(info);
+    BOOL onBatt = (src != NULL && CFEqual(src, CFSTR(kIOPSBatteryPowerValue)));
+    CFRelease(info);
+    return onBatt;
+}
+
+static void syncBatteryKeepAwake(void) {
+    FILE *rf = fopen(kNoSleepReqPath, "r");
+    if (rf) {
+        int req = 0;
+        if (fscanf(rf, "%d", &req) == 1) {
+            writeFlag(kNoSleepPath, req != 0);
+            NSLog(@"tb710fu-autorotate: set BatteryKeepAwake -> %d", req != 0);
+        }
+        fclose(rf);
+        unlink(kNoSleepReqPath);
+    }
+
+    int enabled = readFlag(kNoSleepPath, 0);
+    int curNoSleep = -1;
+    size_t szNoSleep = sizeof(curNoSleep);
+    if (sysctlbyname("kern.tb710fu_no_sleep", &curNoSleep, &szNoSleep, NULL, 0) == 0) {
+        if ((curNoSleep != 0 ? 1 : 0) != enabled) {
+            int val = enabled ? 1 : 0;
+            if (sysctlbyname("kern.tb710fu_no_sleep", NULL, NULL, &val, sizeof(val)) == 0) {
+                NSLog(@"tb710fu-autorotate: set kern.tb710fu_no_sleep -> %d", val);
+            }
+        }
+    }
+    BOOL shouldHold = (enabled != 0);
+    if (shouldHold && gBatteryKeepAwakeID == kIOPMNullAssertionID) {
+        IOReturn kr = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleSystemSleep,
+            kIOPMAssertionLevelOn,
+            CFSTR("TB710FU Battery Keep Awake"),
+            &gBatteryKeepAwakeID);
+        if (kr == kIOReturnSuccess) {
+            NSLog(@"tb710fu-autorotate: acquired BatteryKeepAwake assertion (id=%u)", gBatteryKeepAwakeID);
+        } else {
+            gBatteryKeepAwakeID = kIOPMNullAssertionID;
+            NSLog(@"tb710fu-autorotate: failed to acquire BatteryKeepAwake assertion (0x%x)", kr);
+        }
+    } else if (!shouldHold && gBatteryKeepAwakeID != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(gBatteryKeepAwakeID);
+        NSLog(@"tb710fu-autorotate: released BatteryKeepAwake assertion (id=%u)", gBatteryKeepAwakeID);
+        gBatteryKeepAwakeID = kIOPMNullAssertionID;
+    }
+}
+
 static int readGravityTargetRotation(void) {
     char buf[64] = {0};
     size_t sz = sizeof(buf) - 1;
@@ -199,14 +258,15 @@ int main(void) {
         syncTorch();
         syncDoubleTapWake();
         syncPen();
+        syncBatteryKeepAwake();
 
         __block int lastCandidate = -1;
         __block int stableCount = 0;
         __block CFAbsoluteTime lastRotateAt = 0;
         int notifyToken = 0;
         notify_register_check(kNotifyName, &notifyToken);
-        NSLog(@"tb710fu-autorotate: started (rot=%d als=%d)",
-              readFlag(kRotPath, 0), readFlag(kAlsPath, 1));
+        NSLog(@"tb710fu-autorotate: started (rot=%d als=%d nosleep=%d)",
+              readFlag(kRotPath, 0), readFlag(kAlsPath, 1), readFlag(kNoSleepPath, 0));
 
         // Pump NSRunLoop so SkyLight/CoreGraphics display notifications keep CGDisplayRotation fresh.
         [NSTimer scheduledTimerWithTimeInterval:0.30 repeats:YES block:^(NSTimer * _Nonnull t) {
@@ -216,6 +276,7 @@ int main(void) {
                 syncTorch();
                 syncDoubleTapWake();
                 syncPen();
+                syncBatteryKeepAwake();
                 if (!readFlag(kRotPath, 0)) {
                     lastCandidate = -1;
                     stableCount = 0;

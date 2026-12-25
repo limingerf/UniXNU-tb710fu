@@ -1,0 +1,52 @@
+name: Host unit tests
+
+on:
+  push:
+    paths:
+      - 'package/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'patches/xnu/core/series'
+      - 'patches/xnu/platform/series'
+      - 'board.toml'
+      - 'scripts/run-host-tests.py'
+      - '.github/workflows/host-tests.yml'
+  pull_request:
+    paths:
+      - 'package/**'
+      - 'tests/**'
+      - 'tools/**'
+      - 'patches/xnu/core/series'
+      - 'patches/xnu/platform/series'
+      - 'board.toml'
+      - 'scripts/run-host-tests.py'
+      - '.github/workflows/host-tests.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tb710fu-host-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Run host C/C++, Python, and static L1/boot-args tests
+        run: python3 scripts/run-host-tests.py --junit-out "${RUNNER_TEMP}/host-tests-junit.xml"
+      - name: Upload JUnit report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: host-tests-junit
+          path: ${{ runner.temp }}/host-tests-junit.xml
+          if-no-files-found: ignore

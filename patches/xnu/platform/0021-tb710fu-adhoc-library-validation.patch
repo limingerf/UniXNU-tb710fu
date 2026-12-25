@@ -1,0 +1,69 @@
+diff --git a/security/mac_file.c b/security/mac_file.c
+index 8e4e4d1..c7e3f19 100644
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -44,6 +44,32 @@
+ #include <sys/vnode_internal.h>
+ #include <sys/file.h>
+ #include <sys/file_internal.h>
++#include <sys/codesign.h>
++#include <pexpert/pexpert.h>
++#include <string.h>
++
++extern const char *proc_best_name(proc_t p);
++
++static bool
++tb710fu_allow_adhoc_lv(struct proc *proc)
++{
++	uint32_t skip = 0;
++	if (!PE_parse_boot_argn("no-lc", &skip, sizeof(skip)) || skip == 0 ||
++	    proc == NULL) {
++		return false;
++	}
++	if (csproc_get_platform_binary(proc) == 0 &&
++	    csproc_get_teamid(proc) == NULL) {
++		return true;
++	}
++	const char *name = proc_best_name(proc);
++	if (name != NULL &&
++	    (strncmp(name, "SecurityAgentHel", 16) == 0 ||
++	     strncmp(name, "authorizationhos", 16) == 0)) {
++		return true;
++	}
++	return false;
++}
+ 
+ #include <security/mac_internal.h>
+ 
+@@ -155,9 +181,19 @@ mac_file_check_library_validation(struct proc *proc,
+     struct fileglob *fg, off_t slice_offset,
+     user_long_t error_message, size_t error_message_size)
+ {
++	/*
++	 * Release AMFI ignores amfi_get_out_of_my_way=1, which blocks ad-hoc
++	 * signed sideloaded iOS apps (e.g. PlayCover) and ad-hoc signed
++	 * AuthorizationPlugins (OPDUnlockPlugin in SecurityAgentHelper-arm64).
++	 * Relax library validation for non-platform ad-hoc processes and
++	 * SecurityAgentHelper/authorizationhost when no-lc=1 is set.
++	 */
++	if (tb710fu_allow_adhoc_lv(proc)) {
++		return 0;
++	}
+ 	int error;
+ 
+ 	MAC_CHECK(file_check_library_validation, proc, fg, slice_offset, error_message, error_message_size);
+ 	return error;
+ }
+ 
+@@ -182,6 +218,11 @@ mac_file_check_mmap(struct ucred *cred, struct fileglob *fg, int prot,
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
++	if (error != 0) {
++		if (tb710fu_allow_adhoc_lv(current_proc())) {
++			return 0;
++		}
++	}
+ 	*maxprot = maxp;
+ 	return error;
+ }

@@ -1,0 +1,72 @@
+Subject: [PATCH] tb710fu: cap <=8 GiB macOS desiredvnodes and kdebug trace buffer
+
+On 8 GiB TB710FU macOS 27.3 (hw.memsize_usable = 5.885 GiB, 16 KiB pages),
+live pl341 telemetry shows two large static Wired kernel allocations:
+1. kern.maxvnodes=98304 pins kern.num_vnodes at 98,304 (100% full) while
+   kern.num_files stays around 4,715, consuming ~100+ MiB across vnodes,
+   APFS_INODES, namecache, ubc_info, and vnode-backed vm.objects.
+2. tailspind's background kdebug trace ring allocates ~101 MiB in
+   VM_KERN_MEMORY_DIAG because kdbg_set_nkdbufs_trace() allows up to
+   half of sane_size (~3 GiB).
+
+Cap boot-time desiredvnodes at 32,768 (still ~7x live open files;
+overridable via tb710fu_maxvnodes_cap=0 or runtime sysctl kern.maxvnodes)
+and cap kdebug trace storage at 16 MiB (262,144 events; overridable via
+tb710fu_kdebug_max_mb=0) on <=8 GiB XNU_TARGET_OS_OSX boots to reclaim
+~155-180 MiB of permanent Wired kernel RAM.
+
+diff --git a/bsd/dev/unix_startup.c b/bsd/dev/unix_startup.c
+--- a/bsd/dev/unix_startup.c
++++ b/bsd/dev/unix_startup.c
+@@ -194,6 +194,16 @@ bsd_startupearly(void)
+ 			} else if (desiredvnodes < 65536 && sane_size >= (2ULL << 30)) {
+ 				desiredvnodes = 65536;
+ 			}
++#if XNU_TARGET_OS_OSX
++			if (sane_size <= (8ULL << 30)) {
++				int vnode_cap = 32768;
++				PE_parse_boot_argn("tb710fu_maxvnodes_cap",
++				    &vnode_cap, sizeof(vnode_cap));
++				if (vnode_cap > 0 && desiredvnodes > vnode_cap) {
++					desiredvnodes = vnode_cap;
++				}
++			}
++#endif /* XNU_TARGET_OS_OSX */
+ 		}
+ 		vnodes_sized = 1;
+ 	}
+diff --git a/bsd/kern/kdebug.c b/bsd/kern/kdebug.c
+--- a/bsd/kern/kdebug.c
++++ b/bsd/kern/kdebug.c
+@@ -49,6 +49,7 @@
+ #include <kern/sched_prim.h>
+ #include <sys/lock.h>
+ #include <pexpert/device_tree.h>
++#include <pexpert/pexpert.h>
+ #include <os/atomic.h>
+ #include <os/log.h>
+ 
+@@ -2177,9 +2178,20 @@ kdbg_set_nkdbufs_trace(unsigned int req_nkdbufs_trace)
+ 	 * size", whichever is smaller.
+ 	 */
+ 	kmem_range_id_t range_id = KMEM_RANGE_ID_DATA_SHARED;
+-	const uint64_t max_nkdbufs_trace_64 =
+-	    MIN(kmem_range_id_size(range_id), sane_size) / 2 /
+-	    sizeof(kd_buf);
++	uint64_t max_trace_bytes =
++	    MIN(kmem_range_id_size(range_id), sane_size) / 2;
++#if XNU_TARGET_OS_OSX
++	if (sane_size <= (8ULL << 30)) {
++		uint32_t kdebug_max_mb = 16;
++		PE_parse_boot_argn("tb710fu_kdebug_max_mb",
++		    &kdebug_max_mb, sizeof(kdebug_max_mb));
++		if (kdebug_max_mb > 0 &&
++		    ((uint64_t)kdebug_max_mb << 20) < max_trace_bytes) {
++			max_trace_bytes = (uint64_t)kdebug_max_mb << 20;
++		}
++	}
++#endif /* XNU_TARGET_OS_OSX */
++	const uint64_t max_nkdbufs_trace_64 = max_trace_bytes / sizeof(kd_buf);
+ 	/*
+ 	 * Can't allocate more than 2^38 (2^32 * 64) bytes of events without
+ 	 * switching to a 64-bit event count; should be fine.

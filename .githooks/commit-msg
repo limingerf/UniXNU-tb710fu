@@ -1,0 +1,46 @@
+#!/usr/bin/env bash
+# TB710FU clean-room dev commit-msg provenance guardrail.
+# Enable with: git config core.hooksPath .githooks
+set -euo pipefail
+
+msg_file="${1:-}"
+if [ -z "$msg_file" ] || [ ! -f "$msg_file" ]; then
+  exit 0
+fi
+
+branch="$(git symbolic-ref --short HEAD 2>/dev/null || true)"
+if [ "$branch" != "dev" ]; then
+  exit 0
+fi
+
+staged_files="$(git diff --cached --name-only --diff-filter=ACMRD)"
+if [ -z "$staged_files" ]; then
+  exit 0
+fi
+
+needs_provenance=0
+while IFS= read -r f; do
+  case "$f" in
+    patches/*|package/*|drivers/*|tools/verify/*)
+      needs_provenance=1
+      break
+      ;;
+  esac
+done <<< "$staged_files"
+
+if [ "$needs_provenance" -eq 0 ]; then
+  exit 0
+fi
+
+fail=0
+if ! grep -Eq '^Origin-Commit:[[:space:]]+.+' "$msg_file"; then
+  echo "COMMIT-MSG BLOCK: dev commits touching patches/, package/, drivers/, or tools/verify/ must include 'Origin-Commit: <ref|none (original)>'" >&2
+  fail=1
+fi
+
+if ! grep -Eq '^Upstream-Ref:[[:space:]]+.+' "$msg_file"; then
+  echo "COMMIT-MSG BLOCK: dev commits touching patches/, package/, drivers/, or tools/verify/ must include 'Upstream-Ref: <ref|none (original)>'" >&2
+  fail=1
+fi
+
+exit "$fail"

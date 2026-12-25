@@ -17,6 +17,7 @@ import sys
 from pathlib import Path
 
 MH_MAGIC_64 = 0xFEEDFACF
+L1_CORE_PATCH_LIMIT = 15
 FORBIDDEN_MARKERS = (
     b"tb710fu_live_log_",
     b"tb710fu_ramoops_",
@@ -68,13 +69,76 @@ def verify_kernel(path: Path, allow_legacy_markers: bool = False) -> dict:
     }
 
 
+def verify_patch_series(repo_root: Path) -> dict:
+    """Verify L1 patches/xnu/core/series count <= L1_CORE_PATCH_LIMIT and patch existence."""
+    failures: list[str] = []
+    core_dir = repo_root / "patches" / "xnu" / "core"
+    core_series = core_dir / "series"
+    core_entries: list[str] = []
+    if not core_series.is_file():
+        failures.append(f"missing L1 core series: {core_series}")
+    else:
+        core_entries = [
+            line.strip()
+            for line in core_series.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        if len(core_entries) > L1_CORE_PATCH_LIMIT:
+            failures.append(
+                f"patches/xnu/core/series has {len(core_entries)} patches (hard limit: {L1_CORE_PATCH_LIMIT})"
+            )
+        for entry in core_entries:
+            if not (core_dir / entry).is_file():
+                failures.append(f"missing L1 core patch listed in series: {entry}")
+
+    platform_dir = repo_root / "patches" / "xnu" / "platform"
+    platform_series = platform_dir / "series"
+    platform_entries: list[str] = []
+    if platform_series.is_file():
+        platform_entries = [
+            line.strip()
+            for line in platform_series.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+        for entry in platform_entries:
+            if not (platform_dir / entry).is_file():
+                failures.append(f"missing L1.5 platform patch listed in series: {entry}")
+
+    return {
+        "core_patch_count": len(core_entries),
+        "core_patch_limit": L1_CORE_PATCH_LIMIT,
+        "platform_patch_count": len(platform_entries),
+        "passed": len(failures) == 0,
+        "failures": failures,
+    }
+
+
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description="Verify L1 TB710FU Mach-O kernel artifact.")
-    ap.add_argument("--kernel", required=True, type=Path, help="Path to kernel Mach-O artifact.")
+    ap = argparse.ArgumentParser(description="Verify L1 TB710FU Mach-O kernel artifact and patch series.")
+    ap.add_argument("--kernel", type=Path, default=None, help="Path to kernel Mach-O artifact.")
+    ap.add_argument("--check-series", action="store_true", help="Verify L1 core patch series count <= 15 and file integrity.")
+    ap.add_argument("--repo-root", type=Path, default=Path(__file__).resolve().parents[2], help="Repository root for --check-series.")
     ap.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path.")
     args = ap.parse_args(argv)
 
-    result = verify_kernel(args.kernel)
+    if args.kernel is None and not args.check_series:
+        ap.error("at least one of --kernel or --check-series is required")
+
+    result: dict = {"passed": True, "failures": []}
+    if args.check_series:
+        series_res = verify_patch_series(args.repo_root)
+        result["series"] = series_res
+        if not series_res["passed"]:
+            result["passed"] = False
+            result["failures"].extend(series_res["failures"])
+
+    if args.kernel is not None:
+        kern_res = verify_kernel(args.kernel)
+        result.update({k: v for k, v in kern_res.items() if k not in ("passed", "failures")})
+        if not kern_res["passed"]:
+            result["passed"] = False
+            result["failures"].extend(kern_res["failures"])
+
     if args.json_out is not None:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -85,7 +149,14 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {item}", file=sys.stderr)
         return 1
 
-    print(f"PASS: L1 kernel {result['path']} sha256={result['sha256'][:16]}... ({result['size']} bytes)")
+    if args.check_series:
+        s = result["series"]
+        print(
+            f"PASS: L1 core series {s['core_patch_count']}/{s['core_patch_limit']} "
+            f"(L1.5 platform: {s['platform_patch_count']})"
+        )
+    if args.kernel is not None:
+        print(f"PASS: L1 kernel {result['path']} sha256={result['sha256'][:16]}... ({result['size']} bytes)")
     return 0
 
 

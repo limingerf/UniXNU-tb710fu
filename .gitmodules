@@ -1,4 +1,4 @@
 [submodule "external/NativeMetal"]
 	path = external/NativeMetal
 	url = https://github.com/UniXNU/NativeMetal.git
-	branch = feat/a740-bringup
+	branch = main

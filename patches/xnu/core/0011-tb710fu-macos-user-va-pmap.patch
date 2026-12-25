@@ -156,3 +156,33 @@ index d71840f..4dce8a4 100644
  	mov		x19, lr
  	bl		EXT(set_mmu_ttb)
  	mov		lr, x19
+diff --git a/osfmk/vm/vm_kern.c b/osfmk/vm/vm_kern.c
+--- a/osfmk/vm/vm_kern.c
++++ b/osfmk/vm/vm_kern.c
+@@ -1453,11 +1453,25 @@
+ 
+ 	vm_map_kernel_flags_update_range_id(&vmk_flags, map, map_size);
+ 
++	vm_map_offset_t mask = 0;
++#if defined(__arm64e__) && XNU_TARGET_OS_OSX && !defined(__ARM_16K_PG__)
++	/*
++	 * dyld reserves the image with an untagged VM_FLAGS_ANYWHERE
++	 * allocation before mapping its segments at fixed offsets.
++	 * Preserve arm64 Mach-O 16 KiB section alignment on 4 KiB maps.
++	 */
++	if (!vmk_flags.vmf_fixed && vmk_flags.vm_tag == 0 &&
++	    map == current_map() && !vm_kernel_map_is_kernel(map) &&
++	    VM_MAP_PAGE_MASK(map) == 0xfff && (map_size & 0x3fff) == 0) {
++		mask = 0x3fff;
++	}
++#endif
++
+ 	result = vm_map_enter(
+ 		map,
+ 		&map_addr,
+ 		map_size,
+-		(vm_map_offset_t)0,
++		mask,
+ 		vmk_flags,
+ 		VM_OBJECT_NULL,
+ 		(vm_object_offset_t)0,

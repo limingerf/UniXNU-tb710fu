@@ -1,0 +1,92 @@
+From: TB710FU clean board
+Subject: [PATCH] Keep single-thread prime work on Cortex-X4 across EWMA, CSW, steal, and compaction
+
+On SM8650 4-cluster Edge topology, P2 (cpu5, Cortex-X4) is a 1-core pset
+whose 10 ms EWMA load average remains non-zero across wakeups, quantum
+expirations, and compaction checks, causing single-threaded IN/FG/DF work
+to spill to or remain on A720 psets (P0/P1).
+
+1. Route TH_BUCKET_SHARE_DF to P2 alongside FIXPRI/FG/IN while keeping P->P
+   free_spill intact for immediate multi-thread scaling onto A720 cores.
+2. In sched_edge_migrate_candidate(), keep threads whose preferred pset is P2
+   on P2 whenever cpu5 is idle or when the currently running thread on cpu5
+   expires quantum with an empty P2 runqueue.
+3. In sched_edge_steal_thread(), skip stealing from P2 while cpu5 itself is
+   idle (still allowing immediate steals when cpu5 is busy with queued work).
+4. In Compaction, allow immediate compaction back to P2 whenever cpu5 is idle
+   even if P2's 10 ms EWMA load average has not yet decayed to zero.
+
+Origin-Commit: none (original)
+Upstream-Ref: UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a
+---
+
+diff --git a/osfmk/kern/sched_clutch.c b/osfmk/kern/sched_clutch.c
+index 5c8b3d1..e4f5a6b 100644
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -1414,8 +1414,8 @@ sched_clutch_bucket_group_init(
+ 	if (def_p != PSET_ID_INVALID) {
+ 		if (bucket == TH_BUCKET_SHARE_BG && def_e != PSET_ID_INVALID) {
+ 			init_pset = def_e;
+-		} else if ((bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG ||
+-		    bucket == TH_BUCKET_SHARE_IN) && def_prime != PSET_ID_INVALID) {
++		} else if ((bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG ||
++		    bucket == TH_BUCKET_SHARE_IN || bucket == TH_BUCKET_SHARE_DF) && def_prime != PSET_ID_INVALID) {
+ 			init_pset = def_prime;
+ 		} else {
+ 			init_pset = def_p;
+@@ -5051,6 +5051,11 @@ sched_edge_steal_thread(processor_set_t idle_pset, uint64_t candidate_pset_bitma
+ 	sched_pset_iterate_state_t istate = SCHED_PSET_ITERATE_STATE_INIT;
+ 	while (sched_iterate_psets_ordered(idle_pset, &idle_pset->spill_search_order[PERMISSIVE_MIGRATION_BUCKET], candidate_pset_bitmap, &istate)) {
+ 		processor_set_t steal_from_pset = pset_for_id(istate.spis_pset_id);
++		pset_id_t prime_pset = os_atomic_load(&sched_edge_default_prime_pset_id, relaxed);
++		if (prime_pset != PSET_ID_INVALID && steal_from_pset->pset_id == prime_pset &&
++		    (steal_from_pset->cpu_state_map[PROCESSOR_IDLE] & steal_from_pset->recommended_bitmask) != 0) {
++			continue;
++		}
+ 		bitmap_t migration_allowed_map =
+ 		    os_atomic_load(idle_pset->pset_clutch_root.scr_incoming_migration_allowed[PERMISSIVE_MIGRATION_BUCKET], relaxed);
+ 		if (!sched_edge_pset_peek_steal_possible(steal_from_pset, idle_pset, migration_allowed_map)) {
+@@ -5725,8 +5730,11 @@ sched_edge_thread_should_yield_for_rebalance(processor_t processor, thread_t thr
+ 	 * Compaction:
+ 	 * If the preferred pset for the thread is now idle, try and migrate the thread to that pset.
+ 	 */
++	pset_id_t prime_pset = os_atomic_load(&sched_edge_default_prime_pset_id, relaxed);
+ 	if ((processor->processor_set != preferred_pset) &&
+-	    (sched_edge_pset_load_metric(preferred_pset, thread->th_sched_bucket) == 0)) {
++	    ((sched_edge_pset_load_metric(preferred_pset, thread->th_sched_bucket) == 0) ||
++	     (prime_pset != PSET_ID_INVALID && preferred_pset->pset_id == prime_pset &&
++	      (preferred_pset->cpu_state_map[PROCESSOR_IDLE] & preferred_pset->recommended_bitmask) != 0))) {
+ 		return true;
+ 	}
+ 
+@@ -6159,6 +6167,18 @@ sched_edge_migrate_candidate(processor_set_t _Nullable preferred_pset, thread_t
+ 		goto migrate_candidate_available_check;
+ 	}
+ 
++	pset_id_t prime_pset = os_atomic_load(&sched_edge_default_prime_pset_id, relaxed);
++	if (prime_pset != PSET_ID_INVALID && preferred_pset->pset_id == prime_pset) {
++		if ((preferred_pset->cpu_state_map[PROCESSOR_IDLE] & preferred_pset->recommended_bitmask) != 0) {
++			goto migrate_candidate_available_check;
++		}
++		if ((*options_inout & SCHED_CSW) &&
++		    current_processor()->processor_set == preferred_pset &&
++		    preferred_pset->pset_clutch_root.scr_thr_count == 0) {
++			goto migrate_candidate_available_check;
++		}
++	}
++
+ 	uint32_t preferred_pset_load = shared_rsrc_thread ? (uint32_t)sched_edge_pset_cluster_shared_rsrc_load(preferred_pset, shared_rsrc_type) : sched_edge_pset_load_metric(preferred_pset, thread->th_sched_bucket);
+ 	if (preferred_pset_load == 0) {
+ 		goto migrate_candidate_available_check;
+@@ -6680,8 +6700,8 @@ sched_edge_cpu_init_completed(void)
+ 		for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+ 			if (bucket == TH_BUCKET_SHARE_BG) {
+ 				default_psets[bucket] = eff_e;
+-			} else if (bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG ||
+-			    bucket == TH_BUCKET_SHARE_IN) {
++			} else if (bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG ||
++			    bucket == TH_BUCKET_SHARE_IN || bucket == TH_BUCKET_SHARE_DF) {
+ 				default_psets[bucket] = prime_pset_id;
+ 			} else {
+ 				default_psets[bucket] = mid_pset_id;

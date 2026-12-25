@@ -4,11 +4,12 @@
 // Origin-Commit: breezeczz/UniXNU-caihong@5052611 (package/PadCpuFreq.cpp)
 // Hardware addresses verified against TB710FU sm8650.dtsi (qcom,sm8650-cpufreq-epss /
 // qcom,sm8650-epss-l3):
-//   domain 0 (0x17d91000): hw slots=2 (TB710FU logical cpu0: A520 E-core, MPIDR 0x000)
-//   domain 1 (0x17d92000): hw slots=2 (TB710FU logical cpu3,4: A720-low, MPIDR 0x500,0x600)
-//   domain 2 (0x17d93000): hw slots=1 (TB710FU logical cpu5: Cortex-X4, MPIDR 0x700)
-//   domain 3 (0x17d94000): hw slots=3 (TB710FU logical cpu1,2: A720-high, MPIDR 0x300,0x400)
+//   domain 0 (0x17d91000): hw slots=2 (A520 E-cores, MPIDR 0x000,0x100)
+//   domain 1 (0x17d92000): hw slots=2 (A720-low,     MPIDR 0x500,0x600)
+//   domain 2 (0x17d93000): hw slots=1 (Cortex-X4,    MPIDR 0x700)
+//   domain 3 (0x17d94000): hw slots=3 (A720-high,    MPIDR 0x200,0x300,0x400)
 //   L3 EPSS  (0x17d90000): shared-offset vote 0x90, LUT 0x100
+//   Logical CPU -> EPSS domain is detected dynamically from /cpus/*/reg (MPIDR) at boot.
 //
 // Boot arg `tb710fu-cpufreq=<mode>` (default 4):
 //   0  disabled
@@ -16,6 +17,7 @@
 //   3  static max non-turbo level on all 4 domains + L3
 //   4  adaptive governor with GPU frame floor + L3 scaling
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -72,7 +74,11 @@ constexpr unsigned kDomains = 4;
 constexpr unsigned kCpus = 6;
 constexpr uint64_t kDomainBase[kDomains] = {0x17d91000, 0x17d92000, 0x17d93000, 0x17d94000};
 constexpr unsigned kDomainHwSlots[kDomains] = {2, 2, 1, 3};
-constexpr unsigned kCpuDomain[kCpus] = {0, 3, 3, 1, 1, 2};
+// Runtime-populated from IODeviceTree /cpus/*/reg (MPIDR) in detectCpuDomains().
+// Default matches the 8 GB reference binning [0x000,0x300,0x400,0x500,0x600,0x700].
+unsigned gCpuDomain[kCpus] = {0, 3, 3, 1, 1, 2};
+uint32_t gCpuMpidr[kCpus] = {};
+unsigned gCpuDomainsDetected = 0;
 constexpr uint64_t kL3Base = 0x17d90000;
 constexpr uint64_t kWindowSize = 0x1000;
 constexpr uint32_t kRegEnable = 0x0;
@@ -139,6 +145,7 @@ struct BcmInfo {
 struct CpuDdrVoter {
     IOMemoryMap *rscMap;
     uintptr_t rscVa;
+    QcomRscLayout layout;
     BcmInfo sh0;
     BcmInfo mc0;
     BcmInfo acv;
@@ -173,9 +180,22 @@ struct Levels {
     uint32_t khz[kLutEntries];
 };
 
+struct LlccCpussState {
+    unsigned stage = 0;
+    uint32_t version = 0;
+    unsigned banks = 0;
+    uint32_t config = 0;
+    uint32_t ways = 0;
+    uint32_t before = 0;
+    uint32_t after = 0;
+};
+
 Window gDomain[kDomains], gL3;
+Window gCpuTsens0, gCpuTsens1;
 Levels gLevels[kDomains], gL3Levels;
+LlccCpussState gLlccCpuss;
 unsigned gMode = 4;
+unsigned gTurboOppEnabled = 0;
 uint32_t gCapKHz = 0;
 uint32_t gFloorKHz = 0;
 unsigned gFrameMs = 250;
@@ -185,13 +205,38 @@ unsigned gStarted = 0;
 volatile uint32_t gStage = 0;
 uint64_t gGovWindowNs;
 uint32_t gGovChanges[kDomains];
+uint32_t gPeerRise[kDomains]; // Cumulative additional CPU votes since boot.
 uint32_t gGovMeanMHz[kDomains];
 uint32_t gGovMeanBusy[kDomains];
 volatile uint32_t gFrameWindows = 0;
 volatile uint32_t gCurBusyPm[kDomains];
 
+// Event-driven sched_perfcontrol (CLPC-lite) state — lock-free & interrupt-safe.
+unsigned gPerfCtlEnabled = 1;
+unsigned gPerfCtlRegistered = 0;
+uint32_t gPerfDomainReady[kDomains] = {};
+uint32_t gCurLevelIdx[kDomains] = {};
+uint32_t gPerfCapLevel[kDomains] = {};
+uint32_t gPerfWiLevel[kDomains] = {};
+uint32_t gPerfUiLevel[kDomains] = {};
+uint32_t gPerfInLevel[kDomains] = {};
+uint32_t gScreenOffCached = 0;
+uint64_t gWiActiveEnd = 0;
+uint64_t gWiMaxHoldAbs = 0;
+struct alignas(64) PerfCswCounter {
+    uint64_t value;
+};
+PerfCswCounter gPerfCswCount[kCpus] = {};
+uint64_t gPerfWiNotifyCount = 0;
+uint64_t gPerfWiCtlCount = 0;
+uint32_t gPerfFastUps[kDomains] = {};
+
 inline uint32_t rd32(uintptr_t base, uint32_t reg) {
     return *reinterpret_cast<volatile uint32_t *>(base + reg);
+}
+
+inline void wr32Relaxed(uintptr_t base, uint32_t reg, uint32_t value) {
+    *reinterpret_cast<volatile uint32_t *>(base + reg) = value;
 }
 
 inline void wr32(uintptr_t base, uint32_t reg, uint32_t value) {
@@ -203,6 +248,285 @@ inline uint32_t lutKHz(uint32_t row) {
     const uint32_t src = row >> 30;
     const uint32_t lval = row & 0xff;
     return src ? kXoKHz * lval : kGpllHalfKHz;
+}
+
+// SM8650 CPU TSENS v2 sensors (TB710FU adt-input.dts):
+//   tsens0@0xc228000: sensors 1..14 (cpuss-0..3, cpu-2-*, cpu-1-0/1-*)
+//   tsens1@0xc229000: sensors 1..5  (cpu-1-2-*, cpu-0-0/1-0)
+// Falls back to GPU TSENS only if both CPU TSENS windows are unavailable.
+constexpr uint64_t kCpuTsens0Base = 0xc228000ULL;
+constexpr uint64_t kCpuTsens1Base = 0xc229000ULL;
+
+int readTsensBankMaxDeciC(uintptr_t va, unsigned firstSensor, unsigned lastSensor) {
+    if (!va) return -1;
+    int maxDeciC = -1;
+    for (unsigned s = firstSensor; s <= lastSensor; ++s) {
+        const unsigned off = 0xa0u + 4u * s;
+        uint32_t v = rd32(va, off);
+        for (unsigned t = 1u; !(v & (1u << 21)) && t < 3u; ++t) v = rd32(va, off);
+        if (v == UINT32_MAX || !(v & (1u << 21))) continue;
+        int16_t raw = static_cast<int16_t>(v & 0xfffu);
+        if (raw & 0x800) raw = static_cast<int16_t>(raw | 0xf000);
+        if (raw > -200 && raw < 1500 && raw > maxDeciC) maxDeciC = raw;
+    }
+    return maxDeciC;
+}
+
+int readCpuTsensDeciC() {
+    const int t0 = readTsensBankMaxDeciC(gCpuTsens0.va, 1u, 14u);
+    const int t1 = readTsensBankMaxDeciC(gCpuTsens1.va, 1u, 5u);
+    const int cpuMax = (t0 > t1) ? t0 : t1;
+    return (cpuMax > 0) ? cpuMax : tb710fu_a750_temp_deci_c();
+}
+
+// SM8650 LLCC CPUSS (SCID 1, 5120 KiB, priority 1, bonus_ways 0xffffff, activate_on_init).
+// Provenance: Linux drivers/soc/qcom/llcc-qcom.c sm8650_data[] (LLCC_CPUSS) &
+// TB710FU adt-input.dts /soc/cache-controller@25000000 (llcc-v50, 4 banks).
+IOMemoryMap *mapLlccMmio(uint64_t phys, size_t bytes, bool writeable) {
+    IODeviceMemory *mem = IODeviceMemory::withRange(phys, bytes);
+    if (!mem) return nullptr;
+    const IOOptionBits opts = kIOMapAnywhere | kIOMapInhibitCache | (writeable ? 0 : kIOMapReadOnly);
+    IOMemoryMap *m = mem->map(opts);
+    mem->release();
+    return m;
+}
+
+void activateLlccCpuss(LlccCpussState &s) {
+    uint32_t enabled = 1u;
+    PE_parse_boot_argn("tb710fu-llcc-cpuss", &enabled, sizeof(enabled));
+    if (enabled != 1u) return;
+
+    constexpr uint64_t kLlccBase = 0x25000000ULL;
+    constexpr uint64_t kLlccBroadcast = 0x25800000ULL;
+    constexpr unsigned kSlice = 1u; // LLCC_CPUSS
+    constexpr unsigned kCapacityKiB = 5120u;
+    constexpr uint32_t kAttr = ((kCapacityKiB * 1024u / 4u / 64u) << 16) | (1u << 4);
+    s.stage = 1u;
+
+    IOMemoryMap *common = mapLlccMmio(kLlccBase + 0x34000ULL, 0x1000u, false);
+    if (!common) return;
+    s.version = rd32(common->getVirtualAddress(), 0u);
+    s.banks = rd32(common->getVirtualAddress(), 0xcu) >> 28;
+    common->release();
+    if ((s.version >> 24) != 5u || s.banks != 4u) return;
+
+    IOMemoryMap *states[4] = {};
+    IOMemoryMap *configs[4] = {};
+    auto releaseBanks = [&]() {
+        for (unsigned i = 0; i < 4u; ++i) {
+            if (states[i]) { states[i]->release(); states[i] = nullptr; }
+            if (configs[i]) { configs[i]->release(); configs[i] = nullptr; }
+        }
+    };
+
+    const uint32_t bit = 1u << kSlice;
+    constexpr unsigned kRegs[] = {0xf00u, 0xf0cu, 0xf10u, 0xf14u, 0xf18u, 0xf1cu,
+                                  0xf20u, 0xf24u, 0xf28u, 0xf30u, 0xf2cu};
+    constexpr unsigned kRegCount = sizeof(kRegs) / sizeof(kRegs[0]);
+    uint32_t original[kRegCount] = {};
+    uint32_t wanted[kRegCount] = {};
+    bool active = true;
+    unsigned emptyBanks = 0u;
+
+    for (unsigned i = 0; i < 4u; ++i) {
+        configs[i] = mapLlccMmio(kLlccBase + uint64_t(i) * 0x200000ULL + 0x21000ULL, 0x1000u, false);
+        states[i] = mapLlccMmio(kLlccBase + uint64_t(i) * 0x200000ULL + uint64_t(kSlice) * 4096ULL, 0x1000u, false);
+        if (!configs[i] || !states[i]) { releaseBanks(); return; }
+        const uintptr_t cfg = configs[i]->getVirtualAddress();
+        s.config = rd32(cfg, 4u + kSlice * 8u);
+        s.ways = rd32(cfg, 0x100u + kSlice * 4u);
+        s.before = rd32(states[i]->getVirtualAddress(), 4u);
+        const uint32_t slot0 = rd32(cfg, kSlice * 8u);
+        if (slot0 != 0u || ((s.before & 3u) != 1u && (s.before & 3u) != 2u)) { releaseBanks(); return; }
+        const bool empty = (s.config == 0u && s.ways == 0u && (s.before & 3u) == 2u);
+        if (empty) ++emptyBanks;
+        else if (s.config != kAttr || s.ways != 0xffffffu) { releaseBanks(); return; }
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            const uint32_t obs = rd32(cfg, kRegs[j]);
+            if ((obs == UINT32_MAX && kRegs[j] != 0xf30u) || (i > 0u && original[j] != obs)) {
+                releaseBanks();
+                return;
+            }
+            original[j] = obs;
+            wanted[j] = obs & ~bit;
+            if (!empty && obs != wanted[j]) { releaseBanks(); return; }
+        }
+        active &= ((s.before & 3u) == 1u);
+    }
+
+    if (emptyBanks != 0u) {
+        if (emptyBanks != 4u) { releaseBanks(); return; }
+        IOMemoryMap *bcast = mapLlccMmio(kLlccBroadcast + 0x21000ULL, 0x1000u, true);
+        if (!bcast) { releaseBanks(); return; }
+        const uintptr_t cfg = bcast->getVirtualAddress();
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            if (rd32(cfg, kRegs[j]) != original[j]) { bcast->release(); releaseBanks(); return; }
+        }
+        wr32Relaxed(cfg, 4u + kSlice * 8u, kAttr);
+        wr32Relaxed(cfg, 0x100u + kSlice * 4u, 0xffffffu);
+        for (unsigned j = 0; j < kRegCount; ++j) {
+            if (original[j] != wanted[j]) wr32Relaxed(cfg, kRegs[j], wanted[j]);
+        }
+        __asm__ volatile("dsb sy" ::: "memory");
+        bool verified = true;
+        for (unsigned i = 0; i < 4u && verified; ++i) {
+            const uintptr_t at = configs[i]->getVirtualAddress();
+            s.config = rd32(at, 4u + kSlice * 8u);
+            s.ways = rd32(at, 0x100u + kSlice * 4u);
+            if (s.config != kAttr || s.ways != 0xffffffu) verified = false;
+            for (unsigned j = 0; j < kRegCount && verified; ++j) {
+                if (rd32(at, kRegs[j]) != wanted[j]) verified = false;
+            }
+        }
+        if (!verified) {
+            for (unsigned j = 0; j < kRegCount; ++j) {
+                if (original[j] != wanted[j]) wr32Relaxed(cfg, kRegs[j], original[j]);
+            }
+            wr32Relaxed(cfg, 0x100u + kSlice * 4u, 0u);
+            wr32Relaxed(cfg, 4u + kSlice * 8u, 0u);
+            __asm__ volatile("dsb sy" ::: "memory");
+            bcast->release();
+            releaseBanks();
+            return;
+        }
+        bcast->release();
+    }
+
+    s.stage = 2u;
+    if (!active) {
+        IOMemoryMap *ctrl = mapLlccMmio(kLlccBroadcast + uint64_t(kSlice) * 4096ULL, 0x1000u, true);
+        if (!ctrl) { releaseBanks(); return; }
+        const uintptr_t addr = ctrl->getVirtualAddress();
+        wr32(addr, 0u, 3u);
+        wr32(addr, 0u, 2u);
+        for (unsigned us = 0; us < 100u; ++us) {
+            active = true;
+            for (unsigned i = 0; i < 4u; ++i) {
+                s.after = rd32(states[i]->getVirtualAddress(), 4u);
+                active &= ((s.after & 0x13u) == 0x11u);
+            }
+            if (active) break;
+            IODelay(1);
+        }
+        if (!active) { ctrl->release(); releaseBanks(); return; }
+        wr32(addr, 8u, 1u);
+        ctrl->release();
+    }
+    releaseBanks();
+    s.stage = 3u;
+}
+
+// SM8650 Hardware Bandwidth Monitors (R3 memlat-style DDR/L3 voting).
+// Provenance: TB710FU adt-input.dts & Linux drivers/soc/qcom/icc-bwmon.c.
+//   bwmon-llcc (v4, CPU->LLCC): base 0x240b7400 (page 0x240b7000 + 0x400), count_unit=64 KiB
+//   bwmon-ddr  (v5, LLCC->DDR): base 0x24091000 (page 0x24091000 + 0x000), count_unit=64 KiB
+//   hw_timer_hz = 19.2 MHz; sample_ms = 4 ms -> 1 count = 16 MB/s.
+struct BwmonRegs {
+    uint64_t pagePhys;
+    uint32_t baseOff;
+    uint32_t irqClear;
+    uint32_t irqEnable;
+    uint32_t irqMask;
+    uint32_t enable;
+    uint32_t clear;
+    uint32_t sampleWin;
+    uint32_t thresHigh;
+    uint32_t thresMed;
+    uint32_t thresLow;
+    uint32_t zoneActions;
+    uint32_t thresCount;
+    uint32_t zoneMax0;
+};
+
+constexpr BwmonRegs kBwmonLlccRegs = {
+    0x240b7000ULL, 0x400u,
+    0x108u, 0x10cu, 0xf0u,
+    0x2a0u, 0x2a4u, 0x2a8u,
+    0x2acu, 0x2b0u, 0x2b4u,
+    0x2b8u, 0x2bcu, 0x2e0u
+};
+
+constexpr BwmonRegs kBwmonDdrRegs = {
+    0x24091000ULL, 0x000u,
+    0x008u, 0x00cu, 0x0fu,
+    0x010u, 0x014u, 0x020u,
+    0x024u, 0x028u, 0x02cu,
+    0x030u, 0x034u, 0x044u
+};
+
+constexpr uint32_t kBwmonSampleMs = 4u;
+constexpr uint32_t kBwmonWindowTicks = kBwmonSampleMs * 19200u; // 76800 (19.2 MHz * 4 ms)
+constexpr uint32_t kBwmonUnitMbps = 16u;                        // 64 KiB / 4 ms = 16 MB/s
+
+struct BwmonState {
+    IOMemoryMap *map = nullptr;
+    uintptr_t base = 0;
+    bool ready = false;
+    uint32_t stage = 0; // 0=off, 1=mapped, 2=probe_fail, 3=ready
+    uint32_t lastMbps = 0;
+    uint32_t peakMbps = 0;
+    uint32_t samples = 0;
+    uint32_t boosts = 0;
+};
+
+BwmonState gBwmonLlcc = {};
+BwmonState gBwmonDdr = {};
+unsigned gBwmonEnable = 1;
+
+void initBwmon(BwmonState &b, const BwmonRegs &r) {
+    b.map = mapLlccMmio(r.pagePhys, 0x1000u, true);
+    if (!b.map) return;
+    b.stage = 1u;
+    const uintptr_t va = b.map->getVirtualAddress() + r.baseOff;
+    const uint32_t enPre = rd32(va, r.enable);
+    const uint32_t winPre = rd32(va, r.sampleWin);
+    if (enPre == UINT32_MAX || winPre == UINT32_MAX) {
+        b.stage = 2u;
+        b.map->release();
+        b.map = nullptr;
+        return;
+    }
+    wr32(va, r.enable, 0u);
+    wr32(va, r.irqEnable, 0u);
+    wr32(va, r.irqClear, r.irqMask);
+    wr32(va, r.clear, 0x3u); // BWMON_CLEAR_CLEAR | BWMON_CLEAR_CLEAR_ALL
+    wr32(va, r.sampleWin, kBwmonWindowTicks);
+    wr32(va, r.thresLow, 0u);
+    wr32(va, r.thresMed, 0u);
+    wr32(va, r.thresHigh, 0u);
+    wr32(va, r.zoneActions, 0x95250901u);
+    wr32(va, r.thresCount, 0xffffffffu);
+    wr32(va, r.enable, 1u);
+    const uint32_t winPost = rd32(va, r.sampleWin) & 0xfffffu;
+    if (winPost != kBwmonWindowTicks) {
+        wr32(va, r.enable, 0u);
+        b.stage = 2u;
+        b.map->release();
+        b.map = nullptr;
+        return;
+    }
+    b.base = va;
+    b.ready = true;
+    b.stage = 3u;
+}
+
+uint32_t sampleBwmon(BwmonState &b, const BwmonRegs &r) {
+    if (!b.ready || !b.base) return 0u;
+    uint32_t maxCnt = 0u;
+    for (unsigned z = 0; z < 4u; ++z) {
+        const uint32_t v = rd32(b.base, r.zoneMax0 + 4u * z) & 0xfffu;
+        if (v > maxCnt) maxCnt = v;
+    }
+    wr32(b.base, r.enable, 0u);
+    wr32(b.base, r.clear, 0x1u); // BWMON_CLEAR_CLEAR
+    wr32(b.base, r.enable, 1u);
+    const uint32_t mbps = maxCnt * kBwmonUnitMbps;
+    __atomic_store_n(&b.lastMbps, mbps, __ATOMIC_RELAXED);
+    if (mbps > __atomic_load_n(&b.peakMbps, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&b.peakMbps, mbps, __ATOMIC_RELAXED);
+    }
+    __atomic_fetch_add(&b.samples, 1u, __ATOMIC_RELAXED);
+    return mbps;
 }
 
 inline uint16_t le16p(const uint8_t *p) {
@@ -309,6 +633,7 @@ bool initCpuDdrVoter() {
     gDdr.ready = (gDdr.rscVa != 0);
     gDdr.curLevel = 0;
     if (gDdr.ready) {
+        gDdr.layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
         printf("TB710FU cpufreq: DDR BCM voter ready (SH0=%#x MC0=%#x ACV=%#x cnt=%u)\n",
                gDdr.sh0.addr, gDdr.mc0.addr, gDdr.acv.addr, gDdr.count);
     }
@@ -321,7 +646,7 @@ bool sendCpuDdrVote(unsigned level) {
     if (!lock) { ++gDdr.votesFail; return false; }
     IOLockLock(lock);
 
-    const QcomRscLayout layout = qcom_rsc_layout(rd32(gDdr.rscVa, 0u));
+    const QcomRscLayout &layout = gDdr.layout;
     const uint32_t bit = 1u << kOwnedTcs;
     const uint32_t own = kRscTcs + kOwnedTcs * layout.tcs_stride;
     QcomRpmhWrite ops[32];
@@ -341,19 +666,20 @@ bool sendCpuDdrVote(unsigned level) {
         IOLockUnlock(lock);
         return false;
     }
-    for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    for (unsigned i = 0; i + 1u < n; ++i) wr32Relaxed(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    wr32(gDdr.rscVa, kRscTcs + ops[n - 1u].offset, ops[n - 1u].value);
     bool done = false;
-    for (unsigned i = 0; i < 3000u; ++i) {
+    for (unsigned i = 0; i < 3020u; ++i) {
         if ((rd32(gDdr.rscVa, kRscTcs + layout.irq_status) & bit) &&
             rd32(gDdr.rscVa, own + layout.status) == 1u) {
             done = true;
             break;
         }
-        IODelay(10);
+        IODelay(i < 25u ? 2u : 10u);
     }
-    wr32(gDdr.rscVa, own + layout.control, 1u << 16);
+    wr32Relaxed(gDdr.rscVa, own + layout.control, 1u << 16);
     n = qcom_rpmh_finish(&layout, kOwnedTcs, ops, 32u);
-    for (unsigned i = 0; i < n; ++i) wr32(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
+    for (unsigned i = 0; i < n; ++i) wr32Relaxed(gDdr.rscVa, kRscTcs + ops[i].offset, ops[i].value);
     wr32(gDdr.rscVa, own + layout.wait_for_cmpl, 0u);
     // Always clear our TCS IRQ enable bit after polling finishes so we never
     // leave TCS 2 armed on the shared APPS RSC GIC SPI 5 line.
@@ -418,19 +744,116 @@ void buildLevels(Window &w, Levels &l, bool filterTurbo) {
     w.maxKHz = l.count ? l.khz[l.count - 1] : 0;
 }
 
+inline bool filterTurboForDomain(unsigned d) {
+    /* d1/d3 are the two multi-slot A720 EPSS domains. Keep their turbo rows
+     * opt-in because the silicon voltage margin still needs board validation. */
+    return kDomainHwSlots[d] > 1u && !(gTurboOppEnabled && (d == 1u || d == 3u));
+}
+
 void setDomainLevel(unsigned d, unsigned at) {
     Window &w = gDomain[d];
     const uint32_t level = gLevels[d].index[at];
-    wr32(w.va, kRegPerfState, level);
-    const uint32_t dcvs = rd32(w.va, kRegDcvsCtrl);
-    w.dcvsCtrl = dcvs;
-    if (dcvs & 1) {
+    wr32Relaxed(w.va, kRegPerfState, level);
+    if (w.dcvsCtrl & 1) {
         for (unsigned c = 1; c < kDomainHwSlots[d]; ++c) {
-            wr32(w.va, kRegPerfState + c * 4, level);
+            wr32Relaxed(w.va, kRegPerfState + c * 4, level);
         }
     }
-    w.voted = static_cast<int>(level);
-    w.votedKHz = gLevels[d].khz[at];
+    __asm__ volatile("dsb sy" ::: "memory");
+    __atomic_store_n(&w.voted, static_cast<int>(level), __ATOMIC_RELAXED);
+    __atomic_store_n(&w.votedKHz, gLevels[d].khz[at], __ATOMIC_RELAXED);
+    __atomic_store_n(&gCurLevelIdx[d], at, __ATOMIC_RELEASE);
+}
+
+void updateWiActiveEnd(uint64_t deadline) {
+    const uint64_t now = mach_absolute_time();
+    if (deadline <= now) return;
+    const uint64_t maxEnd = now + gWiMaxHoldAbs;
+    const uint64_t target = (deadline < maxEnd) ? deadline : maxEnd;
+    uint64_t cur = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
+    while (target > cur) {
+        if (__atomic_compare_exchange_n(&gWiActiveEnd, &cur, target, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            break;
+        }
+    }
+}
+
+void perfctlWorkIntervalNotify(perfcontrol_state_t, perfcontrol_work_interval_t wi) {
+    __atomic_fetch_add(&gPerfWiNotifyCount, 1ull, __ATOMIC_RELAXED);
+    if (!wi) return;
+    updateWiActiveEnd(wi->deadline);
+}
+
+void perfctlWorkIntervalCtl(perfcontrol_state_t, perfcontrol_work_interval_instance_t inst) {
+    __atomic_fetch_add(&gPerfWiCtlCount, 1ull, __ATOMIC_RELAXED);
+    if (!inst) return;
+    if (inst->ctl == WORK_INTERVAL_START || inst->ctl == WORK_INTERVAL_UPDATE) {
+        updateWiActiveEnd(inst->deadline);
+    }
+}
+
+void perfctlCsw(perfcontrol_event, uint32_t cpu_id, uint64_t timestamp, uint32_t,
+                struct perfcontrol_thread_data *,
+                struct perfcontrol_thread_data *oncore,
+                struct perfcontrol_cpu_counters *,
+                uint64_t *) {
+    if (cpu_id >= kCpus || !oncore) return;
+    __atomic_fetch_add(&gPerfCswCount[cpu_id].value, 1ull, __ATOMIC_RELAXED);
+    if (__atomic_load_n(&gScreenOffCached, __ATOMIC_RELAXED)) return;
+    const unsigned d = gCpuDomain[cpu_id];
+    if (d >= kDomains || !__atomic_load_n(&gPerfDomainReady[d], __ATOMIC_ACQUIRE)) return;
+
+    const perfcontrol_class_t cls = oncore->perfctl_class;
+    uint32_t want = 0;
+    if (cls == PERFCONTROL_CLASS_REALTIME || cls == PERFCONTROL_CLASS_UI ||
+        cls == PERFCONTROL_CLASS_ABOVEUI) {
+        const uint64_t wiEnd = __atomic_load_n(&gWiActiveEnd, __ATOMIC_RELAXED);
+        const bool wiActive = (wiEnd != 0u && timestamp < wiEnd);
+        want = __atomic_load_n(wiActive ? &gPerfWiLevel[d] : &gPerfUiLevel[d], __ATOMIC_RELAXED);
+    } else if (cls == PERFCONTROL_CLASS_USER_INITIATED) {
+        want = __atomic_load_n(&gPerfInLevel[d], __ATOMIC_RELAXED);
+    } else {
+        return;
+    }
+
+    const uint32_t cap = __atomic_load_n(&gPerfCapLevel[d], __ATOMIC_RELAXED);
+    if (want > cap) want = cap;
+    const Levels &l = gLevels[d];
+    if (want >= l.count) return;
+
+    uint32_t curAt = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_RELAXED);
+    while (want > curAt) {
+        if (__atomic_compare_exchange_n(&gCurLevelIdx[d], &curAt, want, true,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            Window &w = gDomain[d];
+            const uint32_t level = l.index[want];
+            wr32Relaxed(w.va, kRegPerfState, level);
+            if (w.dcvsCtrl & 1) {
+                for (unsigned c = 1; c < kDomainHwSlots[d]; ++c) {
+                    wr32Relaxed(w.va, kRegPerfState + c * 4, level);
+                }
+            }
+            __asm__ volatile("dsb sy" ::: "memory");
+            __atomic_store_n(&w.voted, static_cast<int>(level), __ATOMIC_RELAXED);
+            __atomic_store_n(&w.votedKHz, l.khz[want], __ATOMIC_RELAXED);
+            __atomic_fetch_add(&gPerfFastUps[d], 1u, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+}
+
+void registerPerfControl() {
+    PE_parse_boot_argn("tb710fu-perfctl", &gPerfCtlEnabled, sizeof(gPerfCtlEnabled));
+    if (!gPerfCtlEnabled) return;
+    nanoseconds_to_absolutetime(33000000ull, &gWiMaxHoldAbs);
+    static struct sched_perfcontrol_callbacks cbs = {};
+    cbs.version = SCHED_PERFCONTROL_CALLBACKS_VERSION_8;
+    cbs.work_interval_notify = perfctlWorkIntervalNotify;
+    cbs.csw = perfctlCsw;
+    cbs.work_interval_ctl = perfctlWorkIntervalCtl;
+    sched_perfcontrol_register_callbacks(&cbs, 0);
+    __atomic_store_n(&gPerfCtlRegistered, 1u, __ATOMIC_RELEASE);
 }
 
 void setL3Level(unsigned at) {
@@ -449,7 +872,7 @@ void initEnabledWindows(bool applyStaticVote) {
         if (!w.usableRows) {
             w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
             w.dcvsCtrl = rd32(w.va, kRegDcvsCtrl);
-            buildLevels(w, gLevels[d], kDomainHwSlots[d] > 1);
+            buildLevels(w, gLevels[d], filterTurboForDomain(d));
         }
         if (applyStaticVote && w.voted < 0 && gLevels[d].count) {
             setDomainLevel(d, gLevels[d].count - 1);
@@ -465,9 +888,26 @@ void initEnabledWindows(bool applyStaticVote) {
     }
 }
 
+static inline uint32_t computeCpuThermalTaperPm(int cpuTemp, int warmTemp, int hotTemp) {
+    // Smooth linear thermal taper matching GPU DCVS style: ramp from 0% at
+    // (warmTemp - 4.0C) to 100% at hotTemp so CPU frequency steps down across
+    // EPSS OPP levels instead of hitting a sudden two-step cliff.
+    const int taperStart = warmTemp - 40;
+    const int taperEnd = (hotTemp > taperStart + 10) ? hotTemp : (taperStart + 10);
+    if (cpuTemp <= taperStart) return 0u;
+    if (cpuTemp >= taperEnd) return 1000u;
+    return static_cast<uint32_t>((cpuTemp - taperStart) * 1000 / (taperEnd - taperStart));
+}
+
 void governorThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "tb710fu-cpufreq");
+    unsigned peerEnabled = 1;
+    PE_parse_boot_argn("tb710fu-cpufreq-peer", &peerEnabled, sizeof(peerEnabled));
+    // Two normal 48 ms TSENS periods plus one 32 ms sampling interval.
+    uint64_t peerMaxAge = 0;
+    nanoseconds_to_absolutetime(128000000ull, &peerMaxAge);
     registerPowerMode();
+    registerPerfControl();
     bool advertised = false;
     uint64_t lastIdle[kCpus] = {};
     uint64_t lastT = mach_absolute_time();
@@ -476,8 +916,11 @@ void governorThread(void *, wait_result_t) {
     }
     unsigned cur[kDomains] = {};
     unsigned down[kDomains] = {};
-    unsigned quiet[kDomains] = {};
+    TbPower::CpuDomainActivity activity[kDomains] = {};
     bool ready[kDomains] = {};
+    unsigned deferred = 0;
+    for (unsigned d = 0; d < kDomains; ++d)
+        if (gDomain[d].voted < 0) deferred |= 1u << d;
     bool l3Ready = false;
     unsigned curL3 = 0;
     unsigned downL3 = 0;
@@ -485,6 +928,7 @@ void governorThread(void *, wait_result_t) {
     uint64_t frameAbs = 0, frameEnd = 0, interactionAbs = 0, highFpsEnd = 0;
     int mode = -1;
     TbPower::SubmitWindow submitWindow = {};
+    TbPower::FrameStartup startup = {};
     nanoseconds_to_absolutetime(static_cast<uint64_t>(gFrameMs) * 1000000ull, &frameAbs);
     uint32_t submits = 0, retired = 0;
     native_adreno_fences(&submits, &retired);
@@ -501,6 +945,9 @@ void governorThread(void *, wait_result_t) {
     unsigned deepIdleTicks = 0; // consecutive windows below kDeepIdleBusyPm
     bool deepIdle = false;
     bool sustained = false;
+    uint64_t bwmonElapsedNs = 0;
+    uint32_t llccBwMbps = 0;
+    uint32_t ddrBwMbps = 0;
 
     for (;;) {
         if (!advertised) {
@@ -519,11 +966,16 @@ void governorThread(void *, wait_result_t) {
             highFpsEnd = frameEnd = 0;
             submitWindow.reset();
         }
-        // Sample inside a 144 Hz frame during interaction. Leave static screens
-        // on the normal cadence and use the slow tier only with the panel dark.
-        const bool quietPanel = deepIdle && !fastPoll && tb710fu_backlight_is_off();
-        tb710fu_governor_wait(quietPanel ? 64u : (fastPoll ? 6u : policy.idleCpuMs), lastT);
+        // Sample inside a 144 Hz frame during interaction. When the panel is dark,
+        // step down to 250 ms (or 1000 ms in deep idle) so noisy background daemons
+        // cannot keep the governor waking at 60-125 Hz.
+        const bool darkPanel = tb710fu_backlight_is_off();
+        const unsigned waitMs = darkPanel
+                                    ? (deepIdle ? 1000u : 250u)
+                                    : (fastPoll ? 6u : policy.idleCpuMs);
+        tb710fu_governor_wait(waitMs, lastT);
         const bool screenOff = tb710fu_backlight_is_off();
+        __atomic_store_n(&gScreenOffCached, screenOff ? 1u : 0u, __ATOMIC_RELAXED);
         const uint64_t t = mach_absolute_time();
         const uint64_t dt = t - lastT;
         lastT = t;
@@ -532,6 +984,12 @@ void governorThread(void *, wait_result_t) {
         uint64_t ns = 0;
         absolutetime_to_nanoseconds(dt, &ns);
         winNs += ns;
+        bwmonElapsedNs += ns;
+        if (bwmonElapsedNs >= 5000000ull) {
+            bwmonElapsedNs = 0;
+            if (gBwmonLlcc.ready) llccBwMbps = sampleBwmon(gBwmonLlcc, kBwmonLlccRegs);
+            if (gBwmonDdr.ready) ddrBwMbps = sampleBwmon(gBwmonDdr, kBwmonDdrRegs);
+        }
 
         // Background GPU jobs still count toward load. They should not
         // request a display FPS floor while the physical LEDs are off.
@@ -559,8 +1017,13 @@ void governorThread(void *, wait_result_t) {
         }
         const uint64_t lastTouch = tb710fu_touch_last_mach();
         const bool touchBoost = !screenOff && (lastTouch != 0 && t >= lastTouch && (t - lastTouch) < interactionAbs);
-        const bool highFps = (t < highFpsEnd) || touchBoost;
-        const bool framing = (t < frameEnd) || highFps;
+        const bool interacting = (t < highFpsEnd) || touchBoost;
+        const bool warming = startup.update(mode, !screenOff, interacting, ns);
+        const auto &framePolicy = warming ? TbPower::policies[TbPower::Performance] : policy;
+        const uint64_t wiEndNow = __atomic_load_n(&gWiActiveEnd, __ATOMIC_ACQUIRE);
+        const bool wiFraming = !screenOff && (wiEndNow != 0u && t < wiEndNow);
+        const bool highFps = interacting || warming;
+        const bool framing = (t < frameEnd) || highFps || wiFraming;
         if (framing) __atomic_fetch_add(&gFrameWindows, 1u, __ATOMIC_RELAXED);
 
         uint64_t busy[kDomains] = {};
@@ -569,57 +1032,69 @@ void governorThread(void *, wait_result_t) {
             const uint64_t di = idle - lastIdle[c];
             lastIdle[c] = idle;
             const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
-            const unsigned d = kCpuDomain[c];
+            const unsigned d = gCpuDomain[c];
             if (b > busy[d]) busy[d] = b;
         }
 
+        const bool hotDomain = load.update(busy);
         uint64_t maxPBusy = 0;
-        const int gpuTemp = tb710fu_a750_temp_deci_c();
-        // High-performance SM8650 thermal envelope: keep full 3.30 GHz X4 + 2.96 GHz A720
-        // uncapped below 88C so 120+ Hz gaming never gets single-thread throttled (previous
-        // 72/78C Android-60Hz caps cut X4 to 2.17 GHz & A720-hi to 1.92 GHz at 79C, pushing
-        // MC frame interval from ~7ms to 10+ms). Protect silicon smoothly at 88C / 92C.
-        static constexpr uint32_t kWarmCapKHz[kDomains] = {
-            1900800u, 2649600u, 2956800u, 2649600u
-        };
+        const bool peerReady = peerEnabled && hotDomain && !highFps && !screenOff &&
+                               mode != TbPower::Saver && tb710fu_a750_cpu_peer_ready(t, peerMaxAge);
+        const int cpuTemp = readCpuTsensDeciC();
+        const auto &thermalPol = TbPower::thermalPolicy(mode);
+        // Mode-aware SM8650 smooth linear thermal envelope driven by CPU TSENS
+        // (tsens0+tsens1), decoupled from GPU die temp:
+        // Saver: 78..87C, Balanced: 84..92C, Performance: 85..93C.
         static constexpr uint32_t kHotCapKHz[kDomains] = {
             1689600u, 2323200u, 2553600u, 2323200u
         };
-        const uint32_t *thermalCapKHz = (gpuTemp >= 920) ? kHotCapKHz
-                                                         : ((gpuTemp >= 880) ? kWarmCapKHz : nullptr);
-        const unsigned downHold = fastPoll ? 7u : 3u;
+        const uint32_t thermalTaperPm =
+            computeCpuThermalTaperPm(cpuTemp, thermalPol.cpuWarmTemp, thermalPol.cpuHotTemp);
+        const unsigned downHold = screenOff ? 1u : ((mode == TbPower::Performance && fastPoll) ? 12u : (fastPoll ? 7u : 3u));
+        unsigned newlyReady = 0;
         IOLockLock(gLock);
         for (unsigned d = 0; d < kDomains; ++d) {
             gCurBusyPm[d] = static_cast<uint32_t>(busy[d]);
             Window &w = gDomain[d];
-            if (!w.va || !(rd32(w.va, kRegEnable) & 1)) continue;
+            if (!w.va || (!ready[d] && !(rd32(w.va, kRegEnable) & 1))) continue;
             Levels &l = gLevels[d];
             if (!ready[d]) {
                 if (!w.usableRows) {
                     w.preKHz = (rd32(w.va, kRegDomainState) & 0xff) * kXoKHz;
                     w.dcvsCtrl = rd32(w.va, kRegDcvsCtrl);
-                    buildLevels(w, l, kDomainHwSlots[d] > 1);
+                    buildLevels(w, l, filterTurboForDomain(d));
                 }
                 if (!l.count) continue;
                 cur[d] = l.count - 1;
                 setDomainLevel(d, cur[d]);
                 ready[d] = true;
+                __atomic_store_n(&gPerfCapLevel[d], l.count - 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfWiLevel[d], (l.count - 1) * 85u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfUiLevel[d], (l.count - 1) * 65u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfInLevel[d], (l.count - 1) * 50u / 100u, __ATOMIC_RELAXED);
+                __atomic_store_n(&gPerfDomainReady[d], 1u, __ATOMIC_RELEASE);
+                newlyReady |= deferred & (1u << d);
+            }
+            const uint32_t fastIdx = __atomic_load_n(&gCurLevelIdx[d], __ATOMIC_ACQUIRE);
+            if (fastIdx > cur[d] && fastIdx < l.count) {
+                cur[d] = fastIdx;
+                down[d] = 0;
             }
             if (d > 0 && busy[d] > maxPBusy) maxPBusy = busy[d];
 
             // Attribute the elapsed interval to the vote in effect before this update.
-            mhzNs[d] += static_cast<uint64_t>(l.khz[cur[d]] / 1000u) * ns;
+            mhzNs[d] += static_cast<uint64_t>(w.votedKHz / 1000u) * ns;
             busyNs[d] += busy[d] * ns;
             unsigned want = l.count - 1;
-            const uint64_t topBusy = highFps ? 650u : 720u;
+            const uint64_t topBusy = (mode == TbPower::Performance && highFps) ? 580u : (highFps ? 650u : TbPower::cpuTopPm);
             if (busy[d] < topBusy) {
                 const uint64_t utilMul = highFps ? 145u : 135u;
-                const uint64_t need = static_cast<uint64_t>(l.khz[cur[d]]) * busy[d] * utilMul / 100000;
+                const uint64_t need = static_cast<uint64_t>(w.votedKHz) * busy[d] * utilMul / 100000;
                 want = 0;
                 while (want + 1 < l.count && l.khz[want] < need) ++want;
             }
             if (highFps) {
-                while (want + 1 < l.count && l.khz[want] < policy.cpuFloorKHz[d]) {
+                while (want + 1 < l.count && l.khz[want] < framePolicy.cpuFloorKHz[d]) {
                     ++want;
                 }
             } else if (framing && busy[d] >= 40) {
@@ -631,20 +1106,32 @@ void governorThread(void *, wait_result_t) {
                     ++want;
                 }
             }
-            if (d > 0) {
-                quiet[d] = busy[d] < 250 ? quiet[d] + 1 : 0;
-                if (quiet[d] < (fastPoll ? 16u : 6u)) {
-                    while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
-                }
+            // FrameStartup and active interaction already provide an equal or
+            // higher floor. Only consider CPU demand outside those windows.
+            const unsigned peerFloor = activity[d].update(
+                mode, d, busy[d], peerReady,
+                !screenOff, thermalTaperPm > 0u || cpuTemp <= 0);
+            if (d > 0 && activity[d].quietTicks < (fastPoll ? TbPower::cpuQuietFastTicks : 6u)) {
+                while (want + 1 < l.count && l.khz[want] * 3 < l.khz[l.count - 1]) ++want;
             }
-            uint32_t cap = thermalCapKHz ? thermalCapKHz[d] : l.khz[l.count - 1];
+            static constexpr uint32_t kScreenOffCapKHz[kDomains] = {
+                1152000u, 1152000u, 1152000u, 1152000u
+            };
+            const uint32_t maxKHz = l.khz[l.count - 1];
+            uint32_t cap = maxKHz;
+            if (thermalTaperPm > 0u && maxKHz > kHotCapKHz[d]) {
+                cap = maxKHz - static_cast<uint32_t>(
+                                   static_cast<uint64_t>(maxKHz - kHotCapKHz[d]) * thermalTaperPm / 1000u);
+            }
             if (mode == TbPower::Saver && cap > TbPower::saverCapKHz[d]) cap = TbPower::saverCapKHz[d];
+            if (screenOff && cap > kScreenOffCapKHz[d]) cap = kScreenOffCapKHz[d];
+            unsigned capIdx = l.count - 1;
+            while (capIdx > 0 && l.khz[capIdx] > cap) --capIdx;
+            __atomic_store_n(&gPerfCapLevel[d], capIdx, __ATOMIC_RELAXED);
             while (want > 0 && l.khz[want] > cap) --want;
             if (want > cur[d]) {
                 cur[d] = want;
                 down[d] = 0;
-                setDomainLevel(d, want);
-                ++changes[d];
             } else if (want < cur[d]) {
                 const bool overCap = l.khz[cur[d]] > cap;
                 if (overCap || ++down[d] >= downHold) {
@@ -652,11 +1139,18 @@ void governorThread(void *, wait_result_t) {
                     const unsigned next = (!overCap && framing && cur[d] > want + 2u) ? (cur[d] - 2u) : want;
                     cur[d] = next;
                     down[d] = 0;
-                    setDomainLevel(d, next);
-                    ++changes[d];
                 }
             } else {
                 down[d] = 0;
+            }
+            // Keep this single-sample vote out of the normal downshift hold.
+            // The hot peer already selects fast polling; no extra wakeups.
+            unsigned vote = cur[d];
+            while (vote + 1 < l.count && l.khz[vote] < peerFloor && l.khz[vote + 1] <= cap) ++vote;
+            if (w.voted != l.index[vote]) {
+                if (vote > cur[d]) __atomic_fetch_add(&gPeerRise[d], 1u, __ATOMIC_RELAXED);
+                setDomainLevel(d, vote);
+                ++changes[d];
             }
         }
         // Sustained-load classification, evaluated once per window for L3 + DDR.
@@ -669,7 +1163,6 @@ void governorThread(void *, wait_result_t) {
         uint64_t sumBusy = 0;
         for (unsigned d = 0; d < kDomains; ++d) sumBusy += busy[d];
         const uint32_t avgBusy = static_cast<uint32_t>(sumBusy / kDomains);
-        const bool hotDomain = load.update(busy);
         sustained = avgBusy >= kSustainedAvgPm || (hotDomain && mode != TbPower::Saver);
 
         // maxPBusy deliberately excludes d0 (it only aggregates the performance
@@ -684,9 +1177,9 @@ void governorThread(void *, wait_result_t) {
         }
         deepIdle = deepIdleTicks >= kDeepIdleTicks;
 
-        fastPoll = highFps || framing || maxPBusy >= 350;
+        fastPoll = !screenOff && (highFps || framing || maxPBusy >= 350);
 
-        if (gL3.va && (rd32(gL3.va, kRegEnable) & 1)) {
+        if (gL3.va && (l3Ready || (rd32(gL3.va, kRegEnable) & 1))) {
             if (!l3Ready) {
                 if (!gL3.usableRows) buildLevels(gL3, gL3Levels, false);
                 if (gL3Levels.count) {
@@ -707,7 +1200,7 @@ void governorThread(void *, wait_result_t) {
                 if (maxPBusy < 650) {
                     wantL3 = static_cast<unsigned>(maxPBusy * (gL3Levels.count - 1) / 650);
                     if (highFps) {
-                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < policy.l3FloorKHz) {
+                        while (wantL3 + 1 < gL3Levels.count && gL3Levels.khz[wantL3] < framePolicy.l3FloorKHz) {
                             ++wantL3;
                         }
                     } else if (framing) {
@@ -718,7 +1211,25 @@ void governorThread(void *, wait_result_t) {
                 } else if (!framing && !sustained) {
                     wantL3 = ceilL3;
                 }
-                if (gpuTemp >= 900) {
+                // R3: Hardware BWMON CPU->LLCC / LLCC->DDR traffic overrides single-core busy% ceiling.
+                const uint32_t l3BwMbps = (llccBwMbps > ddrBwMbps) ? llccBwMbps : ddrBwMbps;
+                if (l3BwMbps >= 400u) {
+                    unsigned bwL3Pct = 30u;
+                    if (l3BwMbps >= 10000u) bwL3Pct = 100u;
+                    else if (l3BwMbps >= 6000u) bwL3Pct = 85u;
+                    else if (l3BwMbps >= 3000u) bwL3Pct = 70u;
+                    else if (l3BwMbps >= 1200u) bwL3Pct = 50u;
+                    const unsigned bwL3 = (gL3Levels.count - 1u) * bwL3Pct / 100u;
+                    if (bwL3 > wantL3) {
+                        wantL3 = bwL3;
+                        __atomic_fetch_add(&gBwmonLlcc.boosts, 1u, __ATOMIC_RELAXED);
+                    }
+                }
+                if (screenOff) {
+                    const unsigned offL3 = (gL3Levels.count - 1) / 4u;
+                    if (wantL3 > offL3) wantL3 = offL3;
+                }
+                if (thermalTaperPm >= 750u) {
                     const unsigned thermL3 = (gL3Levels.count - 1) * 90u / 100u;
                     if (wantL3 > thermL3) wantL3 = thermL3;
                 }
@@ -728,7 +1239,7 @@ void governorThread(void *, wait_result_t) {
                     setL3Level(curL3);
                 } else if (wantL3 < curL3) {
                     // Hold L3 for about 66 ms when framing and 48 ms when quiet.
-                    const unsigned holdL3 = fastPoll ? 11u : 3u;
+                    const unsigned holdL3 = screenOff ? 1u : (fastPoll ? 11u : 3u);
                     if (++downL3 >= holdL3) {
                         curL3 = wantL3;
                         downL3 = 0;
@@ -752,6 +1263,13 @@ void governorThread(void *, wait_result_t) {
             winNs = 0;
         }
         IOLockUnlock(gLock);
+
+        if (newlyReady) {
+            deferred &= ~newlyReady;
+            IOLog("TB710FU cpufreq: ready_late=%#x pending=%#x vote_mhz=%u/%u/%u/%u\n",
+                  newlyReady, deferred, gDomain[0].votedKHz / 1000, gDomain[1].votedKHz / 1000,
+                  gDomain[2].votedKHz / 1000, gDomain[3].votedKHz / 1000);
+        }
 
         // CPU-side LLCC (SH0) + LPDDR5X (MC0) + ACV RPMh BCM dynamic voting (after WCN rails settle).
         if (gDdrEnable) {
@@ -780,12 +1298,25 @@ void governorThread(void *, wait_result_t) {
                     wantDdr = 2u;
                 }
                 if (highFps) {
-                    const unsigned floorDdr = mode == TbPower::Performance ? 6u :
-                                              (maxPBusy >= 120u ? kTopCeilDdr : 4u);
+                    const unsigned floorDdr = (mode == TbPower::Performance && maxPBusy >= 350u) ? 7u :
+                                              ((warming || mode == TbPower::Performance) ? 6u :
+                                               (maxPBusy >= 120u ? kTopCeilDdr : 4u));
                     if (wantDdr < floorDdr) wantDdr = floorDdr;
                 }
+                // R3: Hardware BWMON DDR/LLCC traffic drives direct memlat-style DDR floor.
+                const uint32_t ddrSrcMbps = (ddrBwMbps > llccBwMbps) ? ddrBwMbps : llccBwMbps;
+                if (ddrSrcMbps >= 400u) {
+                    const uint64_t needKbps = static_cast<uint64_t>(ddrSrcMbps) * 1350ull; // 1.35x headroom
+                    unsigned bwDdr = 0u;
+                    while (bwDdr + 1u < kDdrLevels && kCpuDdrKbps[bwDdr] < needKbps) ++bwDdr;
+                    if (bwDdr > wantDdr) {
+                        wantDdr = bwDdr;
+                        __atomic_fetch_add(&gBwmonDdr.boosts, 1u, __ATOMIC_RELAXED);
+                    }
+                }
                 if (mode == TbPower::Saver && wantDdr > 6u) wantDdr = 6u;
-                if (gpuTemp >= 910 && wantDdr > 8u) {
+                if (screenOff && wantDdr > 2u) wantDdr = 2u;
+                if (thermalTaperPm >= 875u && wantDdr > 8u) {
                     wantDdr = 8u;
                 }
                 // Never leave a framing window on a reduced tier: if the previous
@@ -796,7 +1327,7 @@ void governorThread(void *, wait_result_t) {
                     sendCpuDdrVote(wantDdr);
                 } else if (wantDdr < gDdr.curLevel) {
                     // About 192 ms during interaction and 64 ms on a quiet desktop.
-                    const unsigned holdDdr = fastPoll ? 32u : 4u;
+                    const unsigned holdDdr = screenOff ? 1u : (fastPoll ? 32u : 4u);
                     if (++downDdr >= holdDdr) {
                         downDdr = 0u;
                         sendCpuDdrVote(wantDdr);
@@ -838,9 +1369,36 @@ extern "C" void tb710fu_governor_wait(unsigned ms, uint64_t lastSample) {
     }
 }
 
+void detectCpuDomains() {
+    IORegistryEntry *cpus = IORegistryEntry::fromPath("/cpus", gIODTPlane);
+    if (!cpus) return;
+    unsigned detected = 0;
+    if (OSIterator *it = cpus->getChildIterator(gIODTPlane)) {
+        while (IORegistryEntry *node = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
+            OSNumber *idNum = OSDynamicCast(OSNumber, node->getProperty("logical-cpu-id"));
+            OSData *regData = OSDynamicCast(OSData, node->getProperty("reg"));
+            if (!idNum || !regData || regData->getLength() < 4) continue;
+            const unsigned cid = static_cast<unsigned>(idNum->unsigned32BitValue());
+            if (cid >= kCpus) continue;
+            const uint32_t mpidr = le32p(static_cast<const uint8_t *>(regData->getBytesNoCopy()));
+            const int dom = TbPower::sm8650DomainForMpidr(mpidr);
+            if (dom >= 0) {
+                gCpuDomain[cid] = static_cast<unsigned>(dom);
+                gCpuMpidr[cid] = mpidr;
+                ++detected;
+            }
+        }
+        it->release();
+    }
+    cpus->release();
+    gCpuDomainsDetected = detected;
+}
+
 extern "C" void tb710fu_cpufreq_start(void) {
     unsigned expected = 0;
     if (!__atomic_compare_exchange_n(&gStarted, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+
+    detectCpuDomains();
 
     unsigned mode = 4, capMHz = 0, minMHz = 0, frameMs = 250, framePct = 42;
     PE_parse_boot_argn("tb710fu-cpufreq", &mode, sizeof(mode));
@@ -848,6 +1406,7 @@ extern "C" void tb710fu_cpufreq_start(void) {
     PE_parse_boot_argn("tb710fu-cpufreq-min", &minMHz, sizeof(minMHz));
     PE_parse_boot_argn("tb710fu-cpufreq-frame-ms", &frameMs, sizeof(frameMs));
     PE_parse_boot_argn("tb710fu-cpufreq-frame-pct", &framePct, sizeof(framePct));
+    PE_parse_boot_argn("tb710fu-cpufreq-turbo", &gTurboOppEnabled, sizeof(gTurboOppEnabled));
 
     gMode = mode;
     gCapKHz = capMHz * 1000u;
@@ -861,18 +1420,28 @@ extern "C" void tb710fu_cpufreq_start(void) {
     gStage = 1;
     for (unsigned d = 0; d < kDomains; ++d) mapWindow(gDomain[d], kDomainBase[d]);
     mapWindow(gL3, kL3Base);
+    mapWindow(gCpuTsens0, kCpuTsens0Base);
+    mapWindow(gCpuTsens1, kCpuTsens1Base);
+    activateLlccCpuss(gLlccCpuss);
+    PE_parse_boot_argn("tb710fu-bwmon", &gBwmonEnable, sizeof(gBwmonEnable));
+    if (gBwmonEnable) {
+        initBwmon(gBwmonLlcc, kBwmonLlccRegs);
+        initBwmon(gBwmonDdr, kBwmonDdrRegs);
+    }
 
     IOLockLock(gLock);
     /* Boost all domains out of any 499 MHz boot floor immediately during boot. */
     initEnabledWindows(gMode >= 3);
     gStage = 2;
-    IOLog("TB710FU cpufreq: mode=%u d0=%u->%u d1=%u->%u d2=%u->%u d3=%u->%u L3=%u MHz\n",
+    IOLog("TB710FU cpufreq: mode=%u d0=%u->%u d1=%u->%u d2=%u->%u d3=%u->%u L3=%u MHz dom=%u,%u,%u,%u,%u,%u(det=%u) (boot requests, 0=unavailable)\n",
           gMode,
           gDomain[0].preKHz / 1000, gDomain[0].votedKHz / 1000,
           gDomain[1].preKHz / 1000, gDomain[1].votedKHz / 1000,
           gDomain[2].preKHz / 1000, gDomain[2].votedKHz / 1000,
           gDomain[3].preKHz / 1000, gDomain[3].votedKHz / 1000,
-          gL3.votedKHz / 1000);
+          gL3.votedKHz / 1000,
+          gCpuDomain[0], gCpuDomain[1], gCpuDomain[2],
+          gCpuDomain[3], gCpuDomain[4], gCpuDomain[5], gCpuDomainsDetected);
     IOLockUnlock(gLock);
 
     if (gMode >= 4) {
@@ -885,16 +1454,24 @@ extern "C" void tb710fu_cpufreq_start(void) {
 }
 
 extern "C" void tb710fu_cpufreq_report(void) {
-    const int gpuTemp = tb710fu_a750_temp_deci_c();
-    const unsigned tcap = (gpuTemp >= 920) ? 2u : ((gpuTemp >= 880) ? 1u : 0u);
-    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u)\n",
-           gMode, gStage, gFrameMs, gFramePct, tcap,
+    const int cpuTemp = readCpuTsensDeciC();
+    const auto &tpol = TbPower::thermalPolicy(tb710fu_power_mode());
+    const uint32_t taperPm = computeCpuThermalTaperPm(cpuTemp, tpol.cpuWarmTemp, tpol.cpuHotTemp);
+    const unsigned tcap = (taperPm >= 1000u) ? 2u : ((taperPm > 0u) ? 1u : 0u);
+    printf("TB710FU cpufreq: mode=%u stage=%u frame=%ums/%u%% tcap=%u(%u%%) cpuT=%d.%dC d0=%uMHz(%u%%) d1=%uMHz(%u%%) d2=%uMHz(%u%%) d3=%uMHz(%u%%) L3=%uMHz ddr=%u(lvl=%u ok=%u fail=%u) dom=%u,%u,%u,%u,%u,%u peer_rise=%u/%u/%u\n",
+           gMode, gStage, gFrameMs, gFramePct, tcap, taperPm / 10u,
+           cpuTemp / 10, (cpuTemp >= 0 ? cpuTemp : -cpuTemp) % 10,
            gDomain[0].votedKHz / 1000u, gCurBusyPm[0] / 10u,
            gDomain[1].votedKHz / 1000u, gCurBusyPm[1] / 10u,
            gDomain[2].votedKHz / 1000u, gCurBusyPm[2] / 10u,
            gDomain[3].votedKHz / 1000u, gCurBusyPm[3] / 10u,
            gL3.votedKHz / 1000u,
-           gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail);
+           gDdr.ready ? 1u : 0u, gDdr.curLevel, gDdr.votesOk, gDdr.votesFail,
+           gCpuDomain[0], gCpuDomain[1], gCpuDomain[2],
+           gCpuDomain[3], gCpuDomain[4], gCpuDomain[5],
+           __atomic_load_n(&gPeerRise[1], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPeerRise[2], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPeerRise[3], __ATOMIC_RELAXED));
     unsigned targetMv[kDomains] = {};
     uint64_t windowNs = 0;
     uint32_t meanMHz[kDomains] = {}, meanBusy[kDomains] = {}, changes[kDomains] = {};
@@ -914,6 +1491,33 @@ extern "C" void tb710fu_cpufreq_report(void) {
     }
     printf("TB710FU cpufreq: opp_target_mv d0=%u d1=%u d2=%u d3=%u (0=unavailable)\n",
            targetMv[0], targetMv[1], targetMv[2], targetMv[3]);
+    printf("TB710FU cpufreq: llcc_cpuss stage=%u v=%08x b=%u cfg=%08x ways=%08x before=%08x after=%08x\n",
+           gLlccCpuss.stage, gLlccCpuss.version, gLlccCpuss.banks,
+           gLlccCpuss.config, gLlccCpuss.ways, gLlccCpuss.before, gLlccCpuss.after);
+    uint64_t cswCount = 0;
+    for (unsigned cpu = 0; cpu < kCpus; ++cpu)
+        cswCount += __atomic_load_n(&gPerfCswCount[cpu].value, __ATOMIC_RELAXED);
+    printf("TB710FU cpufreq: perfctl=%u csw=%llu wi_notify=%llu wi_ctl=%llu fast_up=%u/%u/%u/%u\n",
+           __atomic_load_n(&gPerfCtlRegistered, __ATOMIC_RELAXED),
+           static_cast<unsigned long long>(cswCount),
+           static_cast<unsigned long long>(__atomic_load_n(&gPerfWiNotifyCount, __ATOMIC_RELAXED)),
+           static_cast<unsigned long long>(__atomic_load_n(&gPerfWiCtlCount, __ATOMIC_RELAXED)),
+           __atomic_load_n(&gPerfFastUps[0], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPerfFastUps[1], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPerfFastUps[2], __ATOMIC_RELAXED),
+           __atomic_load_n(&gPerfFastUps[3], __ATOMIC_RELAXED));
+    printf("TB710FU cpufreq: bwmon en=%u llcc=(st=%u last=%u peak=%u n=%u boost=%u) ddr=(st=%u last=%u peak=%u n=%u boost=%u)\n",
+           gBwmonEnable,
+           gBwmonLlcc.stage,
+           __atomic_load_n(&gBwmonLlcc.lastMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonLlcc.peakMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonLlcc.samples, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonLlcc.boosts, __ATOMIC_RELAXED),
+           gBwmonDdr.stage,
+           __atomic_load_n(&gBwmonDdr.lastMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonDdr.peakMbps, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonDdr.samples, __ATOMIC_RELAXED),
+           __atomic_load_n(&gBwmonDdr.boosts, __ATOMIC_RELAXED));
     if (windowNs) {
         printf("TB710FU cpufreq: window_ms=%llu mean_vote_mhz=%u/%u/%u/%u "
                "mean_peak_core_busy_pct=%u/%u/%u/%u vote_changes=%u/%u/%u/%u\n",

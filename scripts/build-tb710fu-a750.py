@@ -27,7 +27,7 @@ import sys
 import tempfile
 
 TARGET = 'arm64e-apple-ios27.0'
-ADRENO740_COMMIT = 'fabdf173f4de125f4e5d09c961539658694e95f6'
+ADRENO740_COMMIT = '0bd6c5e4528833401bd635224862c3f111587866'
 FORBIDDEN_SYMBOLS = (
     'metal2vulkan',
     'libvulkan_freedreno',
@@ -313,18 +313,30 @@ def main() -> None:
 
     # The upstream weak arm64e reference still requires a symbol at static link.
     # TB710FU does not include Sheng's GPU-client scheduler.
-    gen_publish = make_compile_view(out, adreno / 'NativeAdrenoPublish.cpp', {
+    publish_replacements = {
         'extern "C" void sheng_sched_note_gpu_client_thread(void) __attribute__((weak_import));\n': '',
-        '        if((method==NativeAdrenoMethodSubmit || method==NativeAdrenoMethodSubmitManifest) &&\n'
+        '        if(is_submit &&\n'
         '           !status && !connection->kernel_ && !isRenderServer(connection->name_,sizeof(connection->name_)) &&\n'
         '           &sheng_sched_note_gpu_client_thread)\n'
         '            sheng_sched_note_gpu_client_thread();\n': '',
-    })
+        '        g.fence_call=g.wake_lock?thread_call_allocate(fenceCall,nullptr):nullptr;\n':
+            '        g.fence_call=g.wake_lock?thread_call_allocate_with_options(fenceCall,nullptr,THREAD_CALL_PRIORITY_HIGH,THREAD_CALL_OPTIONS_ONCE):nullptr;\n',
+    }
+    # Newer Adreno740 revisions removed the optional Sheng scheduler hook
+    # upstream. Keep strict checks for every remaining transformation while
+    # accepting that already-clean source shape.
+    publish_source = adreno / 'NativeAdrenoPublish.cpp'
+    publish_text = publish_source.read_text()
+    for anchor in tuple(publish_replacements)[:2]:
+        if anchor not in publish_text:
+            del publish_replacements[anchor]
+    gen_publish = make_compile_view(out, publish_source, publish_replacements)
 
     # Caihong's retirement path synchronizes imported writes while the job
     # still holds its mapping references. Apply that ordering to the R16
     # synchronous path, which retains its per-submit access manifest.
-    gen_submit = make_compile_view(out, adreno / 'NativeAdrenoSubmit.cpp', {
+    submit_source = adreno / 'NativeAdrenoSubmit.cpp'
+    submit_replacements = {
         # UniXNU/Adreno740@fabdf173 only advances fence_issued_ for preemptive
         # submission. In single-ring mode submitFramed owns the sequence.
         # Seed the software prefix from that ring, then keep the upstream
@@ -338,14 +350,116 @@ def main() -> None:
         '        if(retired)status=retired;else ++stats_.references_retired;\n'
         '    }\n'
         '    if(status)return poison();\n'
-        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n':
-        '    if(acquire_imports && vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '    if(acquire_imports) {\n'
+        '        if(job.scoped_imports) {\n'
+        '            size_t write_count=0;\n'
+        '            for(size_t i=0;i<job.count;++i)if(job.handle_write_import[i])retire_handles_[write_count++]=job.handles[i];\n'
+        '            if(vm->acquireImportedScoped(retire_handles_,write_count))return poison();\n'
+        '        } else {\n'
+        '            if(vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '        }\n'
+        '    }\n':
+        '    if(acquire_imports) {\n'
+        '        if(job.scoped_imports) {\n'
+        '            size_t write_count=0;\n'
+        '            for(size_t i=0;i<job.count;++i)if(job.handle_write_import[i])retire_handles_[write_count++]=job.handles[i];\n'
+        '            if(vm->acquireImportedScoped(retire_handles_,write_count))return poison();\n'
+        '        } else {\n'
+        '            if(vm->acquireImportedScoped(job.manifest,job.is_ws))return poison();\n'
+        '        }\n'
+        '    }\n'
         '    for(size_t i=0;i<job.count;++i) {\n'
         '        IOReturn retired=vm->retireJobAfterCompletion(job.handles[i]);\n'
         '        if(retired)status=retired;else ++stats_.references_retired;\n'
         '    }\n'
         '    if(status)return poison();\n',
-    })
+        '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n':
+            '    recordSurfaceWrites(job->writes,job->write_count,job->writes_complete);\n'
+            '    for(uint8_t k=0;k<job->write_count;++k) tb710fu_dpu_ubwc_note_gpu_write(job->writes[k].first_pa,value,uint32_t(index));\n',
+    }
+    # The current Adreno740 source already carries the single-ring fence
+    # numbering fix in its upstream implementation. Do not require the old
+    # two-line source anchor when that equivalent code is present.
+    submit_anchor = '    uint32_t issued=fence_issued_;\n' \
+        '    uint32_t r_ret[2]={ring(0)->lastSubmitted(),0};\n'
+    if submit_anchor not in submit_source.read_text():
+        submit_replacements.pop(submit_anchor, None)
+    gen_submit = make_compile_view(
+        out, submit_source, submit_replacements,
+        'extern "C" void tb710fu_dpu_ubwc_note_gpu_write(unsigned long long compFirstPa, unsigned int fence, unsigned int ring);\n')
+
+    gen_user_client = make_compile_view(out, adreno / 'NativeAdrenoUserClient.cpp', {
+        '    const size_t bytes=entry->memory.bytes();\n':
+            '    if(entry->memory.spanCount()) {\n'
+            '        tb710fu_dpu_unpair_ubwc_companion(entry->memory.spans()[0].physical);\n'
+            '    }\n'
+            '    const size_t bytes=entry->memory.bytes();\n',
+        '        if(!comp || comp==entry || comp->unreleasable || !comp->imported || comp->memory.readOnly() ||\n'
+        '           !comp->memory.importedDescriptor() || comp->memory.bytes()<meta[3] ||\n'
+        '           !comp->memory.spanCount() ||\n'
+        '           comp->memory.spans()[0].physical==entry->memory.spans()[0].physical) {\n'
+        '            return kIOReturnBadArgument;\n'
+        '        }\n'
+        '        if(!native_adreno_note_ubwc_companion(entry->memory.spans()[0].physical,\n'
+        '                                              comp->memory.importedDescriptor(),\n'
+        '                                              meta[3],meta[0],meta[1],meta[2]))\n'
+        '            return kIOReturnNoResources;\n':
+            '        if(!comp || comp==entry || comp->unreleasable || comp->memory.readOnly() ||\n'
+            '           comp->memory.bytes()<meta[3] || !comp->memory.spanCount() ||\n'
+            '           comp->memory.spans()[0].physical==entry->memory.spans()[0].physical) {\n'
+            '            return kIOReturnBadArgument;\n'
+            '        }\n'
+            '        size_t totalPages=0;\n'
+            '        const auto *spans=comp->memory.spans();\n'
+            '        const size_t spanCount=comp->memory.spanCount();\n'
+            '        for(size_t i=0;i<spanCount;++i) totalPages += spans[i].bytes / 4096u;\n'
+            '        if(!totalPages || totalPages>8192u) return kIOReturnBadArgument;\n'
+            '        auto *pages=static_cast<unsigned long long *>(IOMalloc(totalPages*sizeof(unsigned long long)));\n'
+            '        if(!pages) return kIOReturnNoMemory;\n'
+            '        size_t idx=0;\n'
+            '        for(size_t i=0;i<spanCount;++i) {\n'
+            '            for(size_t off=0;off<spans[i].bytes && idx<totalPages;off+=4096u)\n'
+            '                pages[idx++]=spans[i].physical+off;\n'
+            '        }\n'
+            '        const int rc=tb710fu_dpu_pair_ubwc_companion(entry->memory.spans()[0].physical,\n'
+            '            pages,static_cast<unsigned>(idx),meta[0],meta[1],meta[2],meta[3]);\n'
+            '        IOFree(pages,totalPages*sizeof(unsigned long long));\n'
+            '        if(rc!=0) return kIOReturnNoResources;\n',
+    }, 'extern "C" int tb710fu_dpu_pair_ubwc_companion(unsigned long long linearFirstPa, const unsigned long long *compPages,\n'
+       '    unsigned compPageCount, unsigned int pixelOffset, unsigned int pixelPitch, unsigned int flagPitch,\n'
+       '    unsigned int totalBytes);\n'
+       'extern "C" void tb710fu_dpu_unpair_ubwc_companion(unsigned long long compFirstPa);\n')
+
+    gen_memory = make_compile_view(
+        out, adreno / 'NativeAdrenoMemory.cpp',
+        {
+            'bool NativeAdrenoMemory::memoryPressure() {return pressure;}\n':
+                'bool NativeAdrenoMemory::memoryPressure()\n'
+                '{\n'
+                '    if (pressure) return true;\n'
+                '    const uint64_t totalGpuBytes = systemBytes + (static_cast<uint64_t>(native_adreno_import_memory[1]) << 10);\n'
+                '    if (totalGpuBytes >= (1024ULL << 20)) return true;\n'
+                '    if (&memorystatus_vm_pressure_level &&\n'
+                '        __atomic_load_n(&memorystatus_vm_pressure_level, __ATOMIC_RELAXED) >= 2u) return true;\n'
+                '    return false;\n'
+                '}\n',
+            '    imported_=importRange(address,bytes,kIODirectionInOut,task);\n':
+                '    const bool isSurfaceIdImport=((address & 0xFFFF000000000000ULL)==0x5349000000000000ULL);\n'
+                '    if(isSurfaceIdImport) {\n'
+                '        const uint32_t sid=static_cast<uint32_t>((address>>12)&0xFFFFFFFFULL);\n'
+                '        imported_=(sid && &tb710fu_lookup_iosurface_descriptor)\n'
+                '            ? tb710fu_lookup_iosurface_descriptor(sid,task) : nullptr;\n'
+                '    } else {\n'
+                '        imported_=importRange(address,bytes,kIODirectionInOut,task);\n'
+                '    }\n',
+            '    status=imported_->prepare();\n    if(status==kNativeAdrenoProtectionFailure) {\n':
+                '    status=imported_->prepare();\n    if(!isSurfaceIdImport && status==kNativeAdrenoProtectionFailure) {\n',
+            '    if(imported_->getLength()!=bytes)goto failed;\n':
+                '    if(isSurfaceIdImport ? (imported_->getLength()<bytes) : (imported_->getLength()!=bytes))goto failed;\n',
+        },
+        'extern "C" unsigned int memorystatus_vm_pressure_level __attribute__((weak_import));\n'
+        'class IOMemoryDescriptor;\n'
+        'extern "C" IOMemoryDescriptor *tb710fu_lookup_iosurface_descriptor(unsigned int surface_id, void *task) __attribute__((weak_import));\n')
 
     cpp_sources = [
         adreno / 'NativeAdrenoSha256.cpp',
@@ -354,14 +468,14 @@ def main() -> None:
         adreno / 'NativeAdrenoPreempt.cpp',
         adreno / 'NativeAdrenoPwrup.cpp',
         adreno / 'NativeAdrenoCpu.cpp',
-        adreno / 'NativeAdrenoMemory.cpp',
+        gen_memory,
         adreno / 'NativeAdrenoPool.cpp',
         adreno / 'NativeAdrenoSmmuMemory.cpp',
         adreno / 'NativeAdrenoSmmuContext.cpp',
         gen_gpu_ctx,
         adreno / 'NativeAdrenoVm.cpp',
         gen_submit,
-        adreno / 'NativeAdrenoUserClient.cpp',
+        gen_user_client,
         gen_publish,
         adreno / 'NativeAdrenoTimer.cpp',
         pkg / 'Tb710fuA750Driver.cpp',

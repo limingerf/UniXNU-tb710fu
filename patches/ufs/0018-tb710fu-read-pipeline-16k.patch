@@ -1,0 +1,275 @@
+Subject: [PATCH] tb710fu: use 16 KiB PRDT pages and pipeline direct reads
+Origin-Commit: d9cdb02ce0f9a601224612cbbc791dc71c101801 (hostReadRuns strategy reference)
+Upstream-Ref: UniXNU/ShengUfs@8f7ea0f20edef952a62233275c2e1ac659f281e2
+
+diff --git a/RootCommands.h b/RootCommands.h
+index 6035901..dad1f54 100644
+--- a/RootCommands.h
++++ b/RootCommands.h
+@@ -156,7 +156,13 @@ static IOReturn hostIssue (const UfsSlot &slot, uint32_t direction, uint32_t dat
+   }
+   if (!gListUncached) cacheCivac (slot.utrd, 32);
+   cacheCivac (slot.ucd, kPrdtOffset + 16 * (entries ? entries : 1U));
+-  if (dataBytes) cacheCivac (prds ? buffer : slot.data, dataBytes);
++  if (dataBytes) {
++    const void *dmaBuffer = prds ? buffer : slot.data;
++    // A read overwrites the destination. Invalidating complete cache lines
++    // avoids writing stale caller data back before the device owns the range.
++    if (direction == 2) cacheInvalidate (dmaBuffer, dataBytes);
++    else cacheCivac (dmaBuffer, dataBytes);
++  }
+   if (!hostInterruptMode ()) hostWrite (0x20, 1);  // Acknowledge completion only; preserve error evidence. With interrupts the handler does.
+   clock_interval_to_deadline (timeoutUs, kMicrosecondScale, deadline);
+   __atomic_or_fetch (&gOutstanding, slot.bit, __ATOMIC_RELEASE);
+@@ -438,6 +444,27 @@ static UfsSlot hostSlotTake (bool *pooled)
+   return ufsSlot (index);
+ }
+ 
++// A pipelined caller must never sleep while holding another slot. Take only a
++// slot that is free at this instant, otherwise let the caller drain requests.
++static bool hostSlotTryTake (UfsSlot *slot, bool *pooled)
++{
++  *pooled = false;
++  if (gHostPanic || gSlotCount < 2) return false;
++  IOLockLock (gSlotLock);
++  if (!gSlotFree) {
++    IOLockUnlock (gSlotLock);
++    return false;
++  }
++  const unsigned index = static_cast<unsigned> (__builtin_ctz (gSlotFree));
++  gSlotFree &= ~(1U << index);
++  const uint32_t busyNow = __atomic_add_fetch (&gSlotsBusy, 1, __ATOMIC_RELAXED);
++  if (busyNow > gSlotsPeak) gSlotsPeak = busyNow;
++  IOLockUnlock (gSlotLock);
++  *pooled = true;
++  *slot = ufsSlot (index);
++  return true;
++}
++
+ static void hostSlotGive (const UfsSlot &slot, bool pooled)
+ {
+   if (!pooled) return;
+@@ -470,27 +497,34 @@ static bool hostRetryable (IOReturn status, uint32_t scsi, unsigned attempt)
+ // The PRDT of a buffer for zero copy: its pages' DMA addresses (hostDmaAddress, supplied by the port; 0 = not reachable), adjacent
+ // pages merged. 0 when the buffer does not qualify (not page aligned, a partial page, longer than kXferMax, an unreachable page, more
+ // than kMaxPrds entries): the caller then uses the slot's data area.
++static constexpr uint32_t kUfsBlockBytes = 4096;
++static constexpr uint32_t kUfsCpuPageBytes = 16 * 1024;
++
+ static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32_t *table)
+ {
+-  if (!gZeroCopy || (reinterpret_cast<uintptr_t> (buffer) & 4095) || !bytes || (bytes & 4095) || bytes > kXferMax) return 0;
++  if (!gZeroCopy || (reinterpret_cast<uintptr_t> (buffer) & (kUfsBlockBytes - 1)) || !bytes ||
++      (bytes & (kUfsBlockBytes - 1)) || bytes > kXferMax) return 0;
++  const uintptr_t virtualAddress = reinterpret_cast<uintptr_t> (buffer);
++  const bool useCpuPages = !(virtualAddress & (kUfsCpuPageBytes - 1)) && !(bytes & (kUfsCpuPageBytes - 1));
++  const uint32_t step = useCpuPages ? kUfsCpuPageBytes : kUfsBlockBytes;
+   unsigned count = 0;
+   uint64_t prevAddr = 0;
+   uint32_t prevBytes = 0;
+-  for (uint64_t at = 0; at < bytes; at += 4096) {
++  for (uint64_t at = 0; at < bytes; at += step) {
+     const uint64_t address = hostDmaAddress (static_cast<const uint8_t *> (buffer) + at);
+-    if (!address || (address & 4095)) return 0;
+-    if (count && prevAddr + prevBytes == address && prevBytes + 4096 <= kPrdMax) {
+-      prevBytes += 4096;
++    if (!address || (address & (kUfsBlockBytes - 1)) || (useCpuPages && (address & (kUfsCpuPageBytes - 1)))) return 0;
++    if (count && prevAddr + prevBytes == address && prevBytes + step <= kPrdMax) {
++      prevBytes += step;
+       if (table) table[4 * (count - 1) + 3] = prevBytes - 1;
+     } else {
+       if (count == kMaxPrds) return 0;
+       prevAddr = address;
+-      prevBytes = 4096;
++      prevBytes = step;
+       if (table) {
+         table[4 * count] = static_cast<uint32_t> (address);
+         table[4 * count + 1] = static_cast<uint32_t> (address >> 32);
+         table[4 * count + 2] = 0;
+-        table[4 * count + 3] = 4095U;
++        table[4 * count + 3] = step - 1;
+       }
+       ++count;
+     }
+@@ -500,7 +534,7 @@ static unsigned hostBuildPrdsToTable (const void *buffer, uint64_t bytes, uint32
+ 
+ // Read `blocks` 4096-byte blocks of LUN `lun` starting at `lba` into dst: iterative (no kernel-stack PRD array or recursion)
+ // so deep APFS/VFS call chains stay well inside the 16 KiB kernel stack.
+-static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++static IOReturn hostRead4kSequential (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
+ {
+   if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) {
+     return kIOReturnBadArgument;
+@@ -538,6 +572,96 @@ static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *ds
+   return kIOReturnSuccess;
+ }
+ 
++// Keep several direct reads in flight when the caller supplies 16 KiB-aligned
++// pages. Staged, unaligned, or non-contiguous buffers retain the conservative
++// single-slot path above, including its BUSY/TASK SET FULL retry handling.
++static IOReturn hostRead4kPipeline (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++{
++  constexpr unsigned kMaxBlocks = kXferMax / kUfsBlockBytes;
++  constexpr unsigned kDepthLimit = 4;
++  struct Request {
++    UfsSlot slot;
++    bool pooled;
++    uint8_t *buffer;
++    uint32_t blocks;
++    uint32_t prds;
++    uint64_t deadline;
++    uint32_t scsi;
++    IOReturn issue;
++    bool issued;
++  };
++  if (gSlotCount < 3 || blocks <= kMaxBlocks) return kIOReturnUnsupported;
++  const unsigned depth = gSlotCount - 1 < kDepthLimit ? gSlotCount - 1 : kDepthLimit;
++  // Preflight every segment before ringing any doorbell. This keeps a
++  // fragmented or unmap-racing buffer on the existing, retry-safe path.
++  for (uint32_t done = 0; done < blocks;) {
++    const uint32_t chunk = blocks - done > kMaxBlocks ? kMaxBlocks : blocks - done;
++    if (!hostBuildPrdsToTable (static_cast<uint8_t *> (dst) + uint64_t (done) * kUfsBlockBytes,
++                               uint64_t (chunk) * kUfsBlockBytes, nullptr)) return kIOReturnUnsupported;
++    done += chunk;
++  }
++  gRootDiagnostic.lba = lba;
++  for (uint32_t done = 0; done < blocks;) {
++    Request requests[kDepthLimit] = {};
++    unsigned count = 0;
++    while (count < depth && done < blocks) {
++      Request &request = requests[count];
++      request.buffer = static_cast<uint8_t *> (dst) + uint64_t (done) * kUfsBlockBytes;
++      request.blocks = blocks - done > kMaxBlocks ? kMaxBlocks : blocks - done;
++      request.prds = hostBuildPrdsToTable (request.buffer, uint64_t (request.blocks) * kUfsBlockBytes, nullptr);
++      if (!request.prds) return kIOReturnBadArgument;
++      if (count == 0) {
++        request.slot = hostSlotTake (&request.pooled);
++      } else if (!hostSlotTryTake (&request.slot, &request.pooled)) {
++        break;
++      }
++      request.scsi = 0xffff;
++      const uint64_t curLba = lba + done;
++      uint8_t cdb[10] = { 0x28, 0, uint8_t (curLba >> 24), uint8_t (curLba >> 16), uint8_t (curLba >> 8), uint8_t (curLba),
++                          0, uint8_t (request.blocks >> 8), uint8_t (request.blocks), 0 };
++      request.issue = hostScsiIssue (request.slot, lun, cdb, 10, 2, request.blocks * kUfsBlockBytes,
++                                     10000000, &request.deadline, &request.scsi, nullptr, request.prds, request.buffer);
++      request.issued = request.issue == kIOReturnSuccess;
++      if (!request.issued) {
++        hostSlotGive (request.slot, request.pooled);
++        for (unsigned i = 0; i < count; ++i) {
++          Request &prior = requests[i];
++          if (prior.issued) {
++            (void) hostScsiAwait (prior.slot, lun, prior.blocks * kUfsBlockBytes, prior.deadline, &prior.scsi,
++                                  prior.buffer, 2);
++            hostSlotGive (prior.slot, prior.pooled);
++          }
++        }
++        return request.issue;
++      }
++      ++count;
++      done += request.blocks;
++    }
++    if (!count) return kIOReturnNotReady;
++    IOReturn firstError = kIOReturnSuccess;
++    bool retrySequentially = false;
++    for (unsigned i = 0; i < count; ++i) {
++      Request &request = requests[i];
++      const IOReturn status = hostScsiAwait (request.slot, lun, request.blocks * kUfsBlockBytes, request.deadline,
++                                             &request.scsi, request.buffer, 2);
++      if (status != kIOReturnSuccess && firstError == kIOReturnSuccess) firstError = status;
++      if (status == kIOReturnNotReady && (request.scsi == 0x08 || request.scsi == 0x28)) retrySequentially = true;
++      hostSlotGive (request.slot, request.pooled);
++    }
++    if (retrySequentially) return hostRead4kSequential (lun, lba, blocks, dst);
++    if (firstError != kIOReturnSuccess) return firstError;
++  }
++  return kIOReturnSuccess;
++}
++
++static IOReturn hostRead4k (uint8_t lun, uint64_t lba, uint32_t blocks, void *dst)
++{
++  if (!gHost.ready || !dst || !blocks || lba > 0xffffffffULL - (blocks - 1)) return kIOReturnBadArgument;
++  const IOReturn pipelined = hostRead4kPipeline (lun, lba, blocks, dst);
++  if (pipelined != kIOReturnUnsupported) return pipelined;
++  return hostRead4kSequential (lun, lba, blocks, dst);
++}
++
+ // ---- Persistent store and log windows ------------------------------------------------------------------------------
+ // The only place this driver writes. At most two windows of 4096-byte LBAs on LUN 0 (the Data store and the diagnostic log),
+ // each opened once by its integration after it has proved that the window lies inside the userdata partition and clear of the
+diff --git a/tests/RootCommands.cpp b/tests/RootCommands.cpp
+index 81fd7d6..707ed30 100644
+--- a/tests/RootCommands.cpp
++++ b/tests/RootCommands.cpp
+@@ -20,13 +20,13 @@ static bool released;
+ 
+ // Use unused slot data for the simulated caller's pages. Both cache callbacks
+ // then see pointers into the same array as the real descriptor and bounce area.
+-static_assert(kExtraDataOffset+kXferMax+4096+1 <= sizeof(memory));
++static_assert(kExtraDataOffset+kXferMax+16384+1 <= sizeof(memory));
+ static unsigned translations, failAt, stride, misalign;
+ static uint64_t mapPage(const void *p)
+ {
+   const uintptr_t base=reinterpret_cast<uintptr_t>(memory+kExtraDataOffset);
+   const uintptr_t va=reinterpret_cast<uintptr_t>(p);
+-  assert(va>=base && va<base+kXferMax+4096 && ((va-base)&4095)==0);
++  assert(va>=base && va<base+kXferMax+16384 && ((va-base)&4095)==0);
+   if (++translations==failAt) return 0;
+   return gHost.phys+kExtraDataOffset+(va-base)*stride+misalign;
+ }
+@@ -146,12 +146,13 @@ static void testPrdt()
+   reset();
+   const unsigned freeBefore=ufs_test_free_slots();
+   uint8_t *p=memory+kExtraDataOffset;
++  if (!(reinterpret_cast<uintptr_t>(p)&(kUfsCpuPageBytes-1))) p+=kUfsBlockBytes;
+   translations=failAt=misalign=0;
+   stride=1;
+   testDmaAddress=mapPage;
+   std::array<uint32_t,4*kMaxPrds+1> table{};
+   table.back()=0x513177ac;
+-  const uint64_t first=gHost.phys+kExtraDataOffset;
++  const uint64_t first=gHost.phys+uint64_t(p-memory);
+   assert(hostBuildPrdsToTable(p+1,4096,nullptr)==0);
+   assert(hostBuildPrdsToTable(p,4095,nullptr)==0);
+   assert(hostBuildPrdsToTable(p,kXferMax+4096,nullptr)==0 && !translations);
+@@ -163,15 +164,27 @@ static void testPrdt()
+   assert((table[4]|(uint64_t(table[5])<<32))==first+kPrdMax);
+   assert(table[3]==kPrdMax-1 && table[7]==4095);
+   stride=2;
++  const uint64_t stridedFirst=gHost.phys+kExtraDataOffset+uint64_t(p-(memory+kExtraDataOffset))*stride;
+   assert(hostBuildPrdsToTable(p,4096*kMaxPrds,table.data())==kMaxPrds);
+   for (unsigned i=0; i<kMaxPrds; ++i) {
+-    assert((table[4*i]|(uint64_t(table[4*i+1])<<32))==first+i*8192);
++    assert((table[4*i]|(uint64_t(table[4*i+1])<<32))==stridedFirst+i*8192);
+     assert(!table[4*i+2] && table[4*i+3]==4095);
+   }
+   assert(hostBuildPrdsToTable(p,4096*(kMaxPrds+1),nullptr)==0);
+   assert(hostBuildPrdsToTable(p,4096*(kMaxPrds+1),table.data())==0);
+   assert(table.back()==0x513177ac);
+ 
++  // A 16 KiB-aligned buffer translates once per CPU page and still merges
++  // adjacent pages into the controller's 256 KiB PRDT entries.
++  const uintptr_t baseAddress=reinterpret_cast<uintptr_t>(memory+kExtraDataOffset);
++  uint8_t *p16=memory+kExtraDataOffset+((kUfsCpuPageBytes-(baseAddress&(kUfsCpuPageBytes-1)))&(kUfsCpuPageBytes-1));
++  translations=0; stride=1;
++  misalign=unsigned((kUfsCpuPageBytes-((gHost.phys+kExtraDataOffset+uint64_t(p16-(memory+kExtraDataOffset)))&(kUfsCpuPageBytes-1)))&(kUfsCpuPageBytes-1));
++  assert(hostBuildPrdsToTable(p16,kXferMax,table.data())==4);
++  assert(translations==kXferMax/kUfsCpuPageBytes);
++  for (unsigned i=0;i<4;++i) assert(table[4*i+3]==kPrdMax-1);
++  misalign=0;
++
+   // A mapping lost between sizing and encoding must never ring the doorbell.
+   stride=1;
+   translations=0;
+@@ -181,9 +194,10 @@ static void testPrdt()
+   assert(ufs_test_free_slots()==freeBefore && __atomic_load_n(&gSlotsBusy,__ATOMIC_RELAXED)==0);
+   failAt=0;
+ 
+-  // A full-size direct request and a trailing page stay sequential.
++  // A full-size direct request and a trailing page use separate in-flight slots.
+   logTransfers.clear();
+   assert(ufs_test_read(0,100,257,p)==0 && dataAcquired);
++  assert(gSlotsPeak>=2);
+   assert(logTransfers.size()==2 && logTransfers[0].prds==4 && logTransfers[1].prds==1);
+   assert(logTransfers[0].lba==100 && logTransfers[0].blocks==256 && !logTransfers[0].write);
+   assert(logTransfers[1].lba==356 && logTransfers[1].blocks==1 && !logTransfers[1].write);

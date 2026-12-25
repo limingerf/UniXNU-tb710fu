@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+﻿// SPDX-License-Identifier: BSD-2-Clause-Patent
 // macOS 26C5035r libSMC read interface backed by the TB710FU PMIC GLINK gauge.
 //
 // Origin-Commit: breezeczz/UniXNU-caihong@53670d21 (package/PadSmc.cpp)
@@ -97,7 +97,7 @@ public:
     }
     bool start(IOService *provider) override {
         if (!OSDynamicCast(AppleSMC, provider) || !IOUserClient::start(provider)) return false;
-        setProperty(kIOUserClientDefaultLockingKey, kOSBooleanTrue);
+        setProperty("IOUserClientDefaultLocking", kOSBooleanTrue);
         return true;
     }
     IOReturn clientClose() override { terminate(); return kIOReturnSuccess; }

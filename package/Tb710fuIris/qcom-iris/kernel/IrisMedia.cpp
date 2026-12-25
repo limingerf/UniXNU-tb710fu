@@ -19,8 +19,8 @@ extern "C" {
  * firmware failed, [5] its last error, [6] notes dropped at a full ring, [7] the last stream's bit depth word, [8] its coded
  * width << 16 | height, [9] bitstream buffers queued, [10] picture buffers queued, [11] pictures returned with data, [12] buffers
  * returned with the error flag, [13] the last ioctl that failed (code << 16 | errno). */
-extern "C" { extern volatile uint32_t iris_media_stats[14]; }
-volatile uint32_t iris_media_stats[14];
+extern "C" { extern volatile uint32_t iris_media_stats[15]; }
+volatile uint32_t iris_media_stats[15];
 
 namespace {
 enum : uint32_t {
@@ -495,7 +495,10 @@ int iris_media_ioctl(unsigned device, uint32_t session, uint32_t code, void *pay
     case IocDecoderCmd: r = size >= 4 ? decoderCommand(m, static_cast<uint32_t *>(payload)) : Einval; break;
     default: break;
     }
-    if (r) iris_media_stats[13] = code << 16 | uint32_t(r);
+    if (r) {
+        iris_media_stats[13] = code << 16 | uint32_t(r);
+        iris_media_stats[14] = iris_media_stats[14] + 1;
+    }
     IOLockUnlock(lock());
     return r;
 }

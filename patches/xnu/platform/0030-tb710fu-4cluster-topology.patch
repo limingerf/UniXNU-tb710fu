@@ -1,0 +1,165 @@
+From: TB710FU clean board
+Subject: [PATCH] Map SM8650 4 EPSS frequency domains to 4 Edge scheduler clusters
+
+Reason: SM8650Q-AB has 4 independent EPSS CPU frequency domains:
+  - E0: cpu0 (MPIDR 0x000, Cortex-A520, EPSS d0)
+  - P0: cpu1..2 (MPIDR 0x300/0x400, Cortex-A720-high x2, EPSS d3)
+  - P1: cpu3..4 (MPIDR 0x500/0x600, Cortex-A720-low x2, EPSS d1)
+  - P2: cpu5 (MPIDR 0x700, Cortex-X4 Prime, EPSS d2)
+
+Previously BCM2837 set MAX_CPU_CLUSTERS=2 and collapsed all P-cores into a
+single pset, mismatching the 4 hardware frequency domains. Raise
+MAX_CPU_CLUSTERS to 4, map MPIDR Aff1 to logical clusters 0..3 (gated by
+boot-arg tb710fu-4cluster, default 1), and route FIXPRI/FG/IN buckets to the
+Prime X4 pset (P2) while routing DF/UT buckets to the mid A720-high pset (P0)
+with free_spill across all P-psets and weighted_spill for E0.
+---
+
+--- a/pexpert/pexpert/arm64/board_config.h
++++ b/pexpert/pexpert/arm64/board_config.h
+@@ -309,7 +309,7 @@
+ 
+ #define MAX_L2_CLINE                   6
+ #define MAX_CPUS                       8
+-#define MAX_CPU_CLUSTERS               2
++#define MAX_CPU_CLUSTERS               4
+ 
+ #define CORE_NCTRS                     8 /* Placeholder; KPC is not enabled for this target */
+ #endif  /* ARM64_BOARD_CONFIG_BCM2837 */
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -1212,6 +1212,10 @@ ml_parse_cpu_topology(void)
+ 	int64_t cluster_max_cpu_phys_id[MAX_CPU_CLUSTER_PHY_ID + 1];
+ 	const boolean_t cpus_boot_arg_present = PE_parse_boot_argn("cpus", &cpu_boot_arg, sizeof(cpu_boot_arg));
+ 	const boolean_t cpumask_boot_arg_present = PE_parse_boot_argn("cpumask", &cpumask_boot_arg, sizeof(cpumask_boot_arg));
++#if defined(ARM64_BOARD_CONFIG_BCM2837)
++	uint32_t four_cluster_boot_arg = 1;
++	PE_parse_boot_argn("tb710fu-4cluster", &four_cluster_boot_arg, sizeof(four_cluster_boot_arg));
++#endif
+ 
+ 	// The cpus=N and cpumask=N boot args cannot be used simultaneously. Flag this
+ 	// so that we trigger a panic later in the boot process, once serial is enabled.
+@@ -1309,6 +1313,26 @@ ml_parse_cpu_topology(void)
+ 		 */
+ #if HAS_CLUSTER
+ 		uint32_t phys_cluster_id = MPIDR_CLUSTER_ID(cpu->phys_id);
++#elif defined(ARM64_BOARD_CONFIG_BCM2837)
++		uint32_t phys_cluster_id;
++		if (four_cluster_boot_arg) {
++			if (cpu->cluster_type != CLUSTER_TYPE_P) {
++				phys_cluster_id = 0; /* E0: Cortex-A520 (EPSS d0) */
++			} else {
++				uint32_t aff1 = (cpu->phys_id >> 8) & 0xffU;
++				if (aff1 == 3 || aff1 == 4) {
++					phys_cluster_id = 1; /* P0: Cortex-A720-high x2 (EPSS d3) */
++				} else if (aff1 == 5 || aff1 == 6) {
++					phys_cluster_id = 2; /* P1: Cortex-A720-low x2 (EPSS d1) */
++				} else if (aff1 == 7) {
++					phys_cluster_id = 3; /* P2: Cortex-X4 Prime (EPSS d2) */
++				} else {
++					phys_cluster_id = 1;
++				}
++			}
++		} else {
++			phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
++		}
+ #else
+ 		uint32_t phys_cluster_id = (cpu->cluster_type == CLUSTER_TYPE_P);
+ #endif
+--- a/osfmk/kern/sched_clutch.c
++++ b/osfmk/kern/sched_clutch.c
+@@ -60,6 +60,7 @@
+ extern void thread_group_apply_default_edge_pset(pset_id_t default_pset[TH_BUCKET_SCHED_MAX], pset_id_t bg_pset[TH_BUCKET_SCHED_MAX]);
+ static _Atomic pset_id_t sched_edge_default_e_pset_id = PSET_ID_INVALID;
+ static _Atomic pset_id_t sched_edge_default_p_pset_id = PSET_ID_INVALID;
++static _Atomic pset_id_t sched_edge_default_prime_pset_id = PSET_ID_INVALID;
+ #endif /* CONFIG_SCHED_EDGE */
+ 
+ #if CONFIG_SCHED_CLUTCH
+@@ -1407,9 +1408,17 @@ sched_clutch_bucket_group_init(
+ #if CONFIG_SCHED_EDGE
+ 	pset_id_t init_pset = sched_boot_pset->pset_id;
+ 	pset_id_t def_p = os_atomic_load(&sched_edge_default_p_pset_id, acquire);
++	pset_id_t def_prime = os_atomic_load(&sched_edge_default_prime_pset_id, acquire);
+ 	pset_id_t def_e = os_atomic_load(&sched_edge_default_e_pset_id, acquire);
+ 	if (def_p != PSET_ID_INVALID) {
+-		init_pset = (bucket == TH_BUCKET_SHARE_BG && def_e != PSET_ID_INVALID) ? def_e : def_p;
++		if (bucket == TH_BUCKET_SHARE_BG && def_e != PSET_ID_INVALID) {
++			init_pset = def_e;
++		} else if ((bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG ||
++		    bucket == TH_BUCKET_SHARE_IN) && def_prime != PSET_ID_INVALID) {
++			init_pset = def_prime;
++		} else {
++			init_pset = def_p;
++		}
+ 	}
+ 	os_atomic_store(&clutch_bucket_group->scbg_preferred_pset, init_pset, relaxed);
+ #else
+@@ -6481,19 +6490,39 @@ sched_edge_cpu_init_completed(void)
+ 		pset_unlock(src_pset);
+ 	}
+ 	sched_edge_config_final_push();
+-	/* Prefer the highest-phys_id P-core (Cortex-X4 on SM8650) first on idle pick. */
++	/* Locate the Prime P-core (highest phys_id, Cortex-X4 on SM8650) and its pset
++	 * across all P-core psets, plus the default mid P-core pset (A720-high). */
++	pset_id_t prime_pset_id = p_pset_id;
++	pset_id_t mid_pset_id = PSET_ID_INVALID;
+ 	if (p_pset_id != PSET_ID_INVALID) {
+-		processor_set_t p_pset = pset_for_id(p_pset_id);
+ 		const ml_topology_info_t *topo = ml_get_topology_info();
+ 		int prime_cpu = -1;
+ 		uint32_t max_phys = 0;
+-		for (int cid = lsb_first(p_pset->cpu_bitmask); cid >= 0; cid = lsb_next(p_pset->cpu_bitmask, cid)) {
+-			if (cid < (int)topo->num_cpus && (prime_cpu < 0 || topo->cpus[cid].phys_id > max_phys)) {
+-				max_phys = topo->cpus[cid].phys_id;
+-				prime_cpu = cid;
++		for (int pid = 0; pid < sched_num_psets; pid++) {
++			processor_set_t ps = pset_for_id(pid);
++			if (!sched_edge_stir_the_pot_core_type_is_desired(ps)) {
++				continue;
++			}
++			for (int cid = lsb_first(ps->cpu_bitmask); cid >= 0; cid = lsb_next(ps->cpu_bitmask, cid)) {
++				if (cid < (int)topo->num_cpus && (prime_cpu < 0 || topo->cpus[cid].phys_id > max_phys)) {
++					max_phys = topo->cpus[cid].phys_id;
++					prime_cpu = cid;
++					prime_pset_id = (pset_id_t)pid;
++				}
+ 			}
+ 		}
++		for (int pid = 0; pid < sched_num_psets; pid++) {
++			processor_set_t ps = pset_for_id(pid);
++			if (sched_edge_stir_the_pot_core_type_is_desired(ps) && (pset_id_t)pid != prime_pset_id) {
++				mid_pset_id = (pset_id_t)pid;
++				break;
++			}
++		}
++		if (mid_pset_id == PSET_ID_INVALID) {
++			mid_pset_id = prime_pset_id;
++		}
+ 		if (prime_cpu >= 0) {
++			processor_set_t p_pset = pset_for_id(prime_pset_id);
+ 			pset_lock(p_pset);
+ 			p_pset->perfcontrol_cpu_preferred_bitmask = (1ULL << prime_cpu);
+ 			pset_unlock(p_pset);
+@@ -6507,11 +6536,19 @@ sched_edge_cpu_init_completed(void)
+ 	if (p_pset_id != PSET_ID_INVALID) {
+ 		pset_id_t eff_e = (e_pset_id != PSET_ID_INVALID) ? e_pset_id : p_pset_id;
+ 		os_atomic_store(&sched_edge_default_e_pset_id, eff_e, release);
+-		os_atomic_store(&sched_edge_default_p_pset_id, p_pset_id, release);
++		os_atomic_store(&sched_edge_default_p_pset_id, mid_pset_id, release);
++		os_atomic_store(&sched_edge_default_prime_pset_id, prime_pset_id, release);
+ 		pset_id_t default_psets[TH_BUCKET_SCHED_MAX];
+ 		pset_id_t bg_psets[TH_BUCKET_SCHED_MAX];
+ 		for (sched_bucket_t bucket = 0; bucket < TH_BUCKET_SCHED_MAX; bucket++) {
+-			default_psets[bucket] = (bucket == TH_BUCKET_SHARE_BG) ? eff_e : p_pset_id;
++			if (bucket == TH_BUCKET_SHARE_BG) {
++				default_psets[bucket] = eff_e;
++			} else if (bucket == TH_BUCKET_FIXPRI || bucket == TH_BUCKET_SHARE_FG ||
++			    bucket == TH_BUCKET_SHARE_IN) {
++				default_psets[bucket] = prime_pset_id;
++			} else {
++				default_psets[bucket] = mid_pset_id;
++			}
+ 			bg_psets[bucket] = eff_e;
+ 		}
+ 		thread_group_apply_default_edge_pset(default_psets, bg_psets);

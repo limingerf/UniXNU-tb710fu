@@ -2,6 +2,8 @@
 
 Read `STATUS.md` first (hard limit <= 80 lines). Historical context lives read-only in `archive/codex-dirty-cb03cb2` (`cb03cb2`).
 
+For macOS kernel builds, signed B-slot updates, EDL flashing or post-boot verification, read [the TB710FU build and flash skill](docs/skills/tb710fu-build-flash/SKILL.md). Follow only the stages the user requested.
+
 ## 1. Four-Tier Authority Hierarchy (Read-Only References)
 
 1. **UniXNU Upstream & Docs (Highest Authority)**: `UniXNU/UniXNU@0c1bac3d51a3009dca1708b15a5198f4b43d057a`, `UniXNU/XnuPrelink`, `UniXNU/DarwinBoot`, `UniXNU/ShengUfs`, `UniXNU/NativeMetal`. Never reinvent or hard-patch what UniXNU provides via native hooks or boot-args.
@@ -15,6 +17,7 @@ Never modify a higher layer until the lower layer passes its Gate:
 
 - **L0 (`manifests/baseline.lock.json`, `tools/verify/`)**: Explicit SHA-256 lock, `--adt-vendor` decoupling, `/arm-io/intc` (`arm,gic-v3`, `0x17000000` ranges) hard assertions, `build-receipt.json`. Zero hardcoded local paths; zero implicit `out/` fallback.
 - **L1 (`patches/xnu/core/`, `board/tb710fu/`, `patches/ufs/`)**: Minimal boot + GOP display + touch/input + UFS + CDC kernel (`<= 15` core XNU patches).
+- **L1.5 (`patches/xnu/platform/`)**: macOS desktop platform services, memory/scheduler policy, and code-signing patches layered after `core` and before `gpu-abi` (unlocked only when `dev-gate1-clean-boot` is satisfied).
 - **L2 (`patches/xnu/gpu-abi/`)**: Placeholder for `NativeAdrenoABI v2` / `AGXAccelerator` (unlocked only after `dev-gate1-clean-boot`).
 - **L3 (`external/NativeMetal`)**: Placeholder for official `UniXNU/NativeMetal` Git Submodule.
 

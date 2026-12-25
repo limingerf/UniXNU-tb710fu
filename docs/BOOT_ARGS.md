@@ -107,3 +107,51 @@ tb710fu-touch=3 tb710fu-keys=1
 | **Wi-Fi 7** (`Tb710fuWifi`) | `wifi=1..5` (optional `wifi-smmu-bank=N`) | Prelinked; default off, ready for staged hardware verification. |
 | **Bluetooth** (`Tb710fuBluetooth`) | `bt=1..3` (optional `tb710fu-bt-log`, `tb710fu-bt-speed`, `tb710fu-bt-fw`, `tb710fu-bt-bdaddr`) | Prelinked; default off, ready for staged hardware verification. |
 | **USB-C OTG / USB3** (`Tb710fuOtg`) | `tb710fu-otg=0..2` (default `1` UCSI auto role switch), `tb710fu-otg-usb3=0..8` (default `8` SuperSpeed 5 Gbps with early-U3 enumeration resume; `0` forces USB2 fallback; runtime `kern.tb710fu_otg_usb3`) | Prelinked; enabled by default. |
+
+---
+
+## 3. Complete `tb710fu-*` Registry (`manifests/bootargs.toml`)
+
+> Auto-checked bidirectionally against `PE_parse_boot_argn` in `package/` via `python3 tools/tb710fu_bootargs.py --check-registry`. Diagnostic flags (`Diag = yes`) are forbidden in release `board.toml` `kernel_args`.
+
+| Name | Type | Default | Layer | Diag | Driver | Description |
+|---|---|---|---|---|---|---|
+| `tb710fu-144hz` | `u32` | `1` | L1 | no | `GopDisplaySupport.cpp` | Enable 144 Hz HFP-DFPS display mode support. |
+| `tb710fu-als` | `u32` | `0` | L1.5 | no | `Tb710fuSensors,Tb710fuAdsp,Tb710fuInput` | Enable STK6B9X ambient light sensor and CoreBrightness auto-brightness. |
+| `tb710fu-backlight` | `u32` | `0` | L1 | no | `GopDisplaySupport.cpp,Tb710fuInput` | Dual SY7758 panel backlight control mode (2 = active board profile). |
+| `tb710fu-bt-bdaddr` | `string` | *(unset)* | L1.5 | no | `Tb710fuBluetooth` | Override WCN7850 Bluetooth MAC address (XX:XX:XX:XX:XX:XX). |
+| `tb710fu-bt-fw` | `string` | *(unset)* | L1.5 | no | `Tb710fuBluetooth` | Override WCN7850 Bluetooth firmware image selection. |
+| `tb710fu-bt-log` | `u32` | `0` | L1.5 | yes | `Tb710fuBluetooth` | Verbose Bluetooth HCI/UART diagnostic logging (disabled in release). |
+| `tb710fu-bt-sleep` | `u32` | `1` | L1.5 | no | `Tb710fuBluetooth` | Enable QCA IBS Bluetooth UART low-power sleep protocol. |
+| `tb710fu-bt-speed` | `u32` | `3000000` | L1.5 | no | `Tb710fuBluetooth` | Bluetooth GENI UART baud rate override. |
+| `tb710fu-bwmon` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable SM8650 hardware BWMON-LLCC/DDR memlat bandwidth voting. |
+| `tb710fu-cam` | `u32` | `1` | L1.5 | no | `Tb710fuCamera` | Enable GC13A2/OV13B10 + Virtual UVC 1.1 camera service (0 disables). |
+| `tb710fu-cdc` | `u32` | `0` | L1 | no | `Tb710fuUsbCdc` | Enable DWC3 USB CDC ACM serial console (COM5). |
+| `tb710fu-cpufreq` | `u32` | `0` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Dynamic 4-domain SM8650 EPSS + L3 CPUFreq governor mode (4 = full). |
+| `tb710fu-cpufreq-cap` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Manual CPUFreq frequency cap override in MHz for thermal/power testing. |
+| `tb710fu-cpufreq-frame-ms` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Frame-pacing CPUFreq boost window in milliseconds (tuning override). |
+| `tb710fu-cpufreq-frame-pct` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Frame-pacing CPUFreq boost percentage (tuning override). |
+| `tb710fu-cpufreq-min` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Manual CPUFreq minimum floor override in MHz for experiments. |
+| `tb710fu-cpufreq-peer` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Peer-cluster CPUFreq coupling override for experiments. |
+| `tb710fu-cpufreq-turbo` | `u32` | `0` | L1.5 | yes | `Tb710fuCpuFreq.cpp` | Experimental opt-in for A720 turbo OPP rows on EPSS domains d1 and d3. |
+| `tb710fu-gop` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Start TB710FU IOMobileFramebuffer GOP display adapter. |
+| `tb710fu-gop-dpi` | `u32` | `0` | L1 | no | `GopDisplayStart.cpp` | Override reported panel DPI for GOP display. |
+| `tb710fu-gop-frame` | `u32` | `0` | L1 | yes | `GopDisplaySupport.cpp` | Diagnostic GOP frame-level trace/override flag (disabled in release). |
+| `tb710fu-gop-sample` | `u32` | `0` | L1 | yes | `GopDisplaySupport.cpp` | Diagnostic GOP frame sampling interval (disabled in release). |
+| `tb710fu-gop-settle` | `u32` | `2000` | L1 | no | `Tb710fuUsbCdc` | Minimum settle delay (ms) after CDC start before GOP display start. |
+| `tb710fu-gyro` | `u32` | `1` | L1.5 | no | `Tb710fuSensors` | Enable gyroscope/IMU sensor path. |
+| `tb710fu-input-frames` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Limit/dump raw touch input frames for bring-up diagnostics. |
+| `tb710fu-input-verbose` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Verbose touch/pogo input event logging (disabled in release). |
+| `tb710fu-iris33` | `u32` | `1` | L1.5 | no | `Tb710fuIris` | Enable SM8650 Iris33 hardware video decode/encode driver. |
+| `tb710fu-iris33-avd` | `u32` | `1` | L1.5 | no | `Tb710fuIris` | Enable native AppleAVD clear H.264/HEVC/HEIC decode bridge. |
+| `tb710fu-keys` | `u32` | `0` | L1 | no | `Tb710fuInput` | Enable side power/volume hardware keys. |
+| `tb710fu-llcc-cpuss` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable SM8650 LLCC CPUSS cache slice activation (SCID 1, 5120 KiB). |
+| `tb710fu-otg` | `u32` | `1` | L1.5 | no | `Tb710fuOtg` | USB-C OTG host/device role switch mode (1 = UCSI auto). |
+| `tb710fu-otg-usb3` | `u32` | `8` | L1.5 | no | `Tb710fuOtg` | USB 3.0 5 Gbps QMP PHY + xHCI mode (8 = SuperSpeed, 0 = USB2 fallback). |
+| `tb710fu-perfctl` | `u32` | `1` | L1.5 | no | `Tb710fuCpuFreq.cpp` | Enable event-driven sched_perfcontrol (CLPC-lite) fast ramp hooks. |
+| `tb710fu-touch` | `u32` | `0` | L1 | no | `Tb710fuInput` | NT36532 SPI touch + Pogo keyboard/touchpad stage (3 = full active). |
+| `tb710fu-touch-fuse` | `u32` | `0` | L1 | yes | `Tb710fuInput` | Diagnostic touch controller fuse/self-test override. |
+| `tb710fu-touch-irq` | `u32` | `1` | L1 | no | `Tb710fuInput` | Enable interrupt-driven NT36532 touch sampling (0 = polling fallback). |
+| `tb710fu-touch-pointer` | `u32` | `0` | L1 | no | `Tb710fuInput` | Touch pointer mode override. |
+| `tb710fu-ucsi` | `u32` | `1` | L1.5 | no | `Tb710fuPower` | Enable Qualcomm PMIC GLINK UCSI Type-C connector state machine. |
+| `tb710fu-watchdog` | `u32` | `0` | L1.5 | yes | `Tb710fuWatchdog.cpp` | Diagnostic watchdog override flag (disabled in release). |

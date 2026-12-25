@@ -1,0 +1,157 @@
+From: TB710FU Maintainers <tb710fu@unixnu.local>
+Subject: [PATCH] vm: nest primary shared region default-key AUTH sections to avoid 16K unnest storm
+
+On 16 KiB arm64e (pmap shared region granularity 32 MiB), dyld_shared_cache_arm64e
+contains 6 AUTH sections across 3 .dylddata subcaches, including 25.dylddata
+__AUTH_CONST below lowest_unnestable_addr. Skipping sr_map installation for all
+AUTH sections forces every arm64e process into per-task mach_vm_map_kernel
+overwrites in vm_shared_region_auth_remap(), unnesting ~16-18 32 MiB twigs per
+process (~155 MiB Wired vm.user_pte_pages across ~550 processes) and spamming
+"triggered unnest of range 0x1e8000000->0x1f0000000", even though 90%+ of
+processes share the exact same default platform jop_pid.
+
+Pre-map the primary system shared region's AUTH sections into sr_map with the
+boot task's default platform jop_pid during vm_shared_region_slide_mapping()
+(using shared_region_pager_match so object->vo_copy stays referenced), while
+keeping sr_auth_section[] intact so any task with a different jop_pid or TPRO
+still takes the private remap path. In vm_shared_region_auth_remap(), return
+early on the fast path when task->jop_pid matches sr->sr_auth_default_jop_pid.
+
+---
+ osfmk/vm/vm_shared_region.c     | 85 +++++++++++++++++++++++++++++++++
+ osfmk/vm/vm_shared_region_xnu.h |  2 +
+ 2 files changed, 87 insertions(+)
+
+diff --git a/osfmk/vm/vm_shared_region.c b/osfmk/vm/vm_shared_region.c
+index 111111111111..222222222222 100644
+--- a/osfmk/vm/vm_shared_region.c
++++ b/osfmk/vm/vm_shared_region.c
+@@ -906,6 +906,8 @@ vm_shared_region_create(
+ 	shared_region->sr_images = NULL;
+ #if __has_feature(ptrauth_calls)
+ 	shared_region->sr_reslide = reslide;
++	shared_region->sr_auth_default_mapped = false;
++	shared_region->sr_auth_default_jop_pid = 0;
+ 	shared_region->sr_num_auth_section = 0;
+ 	shared_region->sr_next_auth_section = 0;
+ 	shared_region->sr_auth_section = NULL;
+@@ -1283,6 +1285,21 @@ vm_shared_region_auth_remap(vm_shared_region_t sr)
+ 		return KERN_SUCCESS;
+ 	}
+ 
++	/*
++	 * Fast path: primary shared region pre-mapped the default platform
++	 * jop_pid AUTH sections into the nested sr_map. Tasks sharing that
++	 * exact jop_pid (and not needing per-task TPRO flags) inherit the
++	 * nested mappings directly without triggering per-process unnesting.
++	 */
++	if (sr->sr_auth_default_mapped &&
++	    use_ptr_auth &&
++	    task->jop_pid == sr->sr_auth_default_jop_pid &&
++	    !(vm_map_tpro(task->map) && task_has_tpro(task))) {
++		task->shared_region_auth_remapped = TRUE;
++		vm_shared_region_release(sr);
++		return KERN_SUCCESS;
++	}
++
+ 	/*
+ 	 * Remap any sections with pointer authentications into the private map.
+ 	 */
+@@ -2706,6 +2723,82 @@ vm_shared_region_slide_mapping(
+ 		 * will need to take a reference to it.
+ 		 */
+ 		si->si_shared_region = sr;
++
++		/*
++		 * Pre-map the primary system shared region's AUTH sections into
++		 * the nested sr_map using the boot task's default platform
++		 * jop_pid. Keeping sr_auth_section[] intact preserves the
++		 * private remap path for any task with a different jop_pid.
++		 */
++		if (!sr->sr_reslide &&
++		    !sr->sr_driverkit &&
++		    (primary_system_shared_region == NULL ||
++		    primary_system_shared_region == sr) &&
++		    object->vo_copy != VM_OBJECT_NULL) {
++			task_t cur_task = current_task();
++			uint64_t def_jop = task_sign_pointers(cur_task) ? cur_task->jop_pid : 0;
++			bool can_nest = false;
++
++			if (def_jop != 0) {
++				if (sr->sr_next_auth_section == 1) {
++					sr->sr_auth_default_jop_pid = def_jop;
++					sr->sr_auth_default_mapped = true;
++					can_nest = true;
++				} else if (sr->sr_auth_default_mapped &&
++				    sr->sr_auth_default_jop_pid == def_jop) {
++					can_nest = true;
++				} else {
++					sr->sr_auth_default_mapped = false;
++				}
++			} else {
++				sr->sr_auth_default_mapped = false;
++			}
++
++			if (can_nest) {
++				sr_map = vm_shared_region_vm_map(sr);
++				kr = find_mapping_to_slide(sr_map,
++				    (vm_map_address_t)slid_mapping, &tmp_entry_store);
++				if (kr == KERN_SUCCESS) {
++					tmp_entry = &tmp_entry_store;
++					if (tmp_entry->vme_end - tmp_entry->vme_start == size) {
++						sr_pager = shared_region_pager_match(object,
++						    si->si_start, si, def_jop);
++						if (sr_pager != MEMORY_OBJECT_NULL) {
++#if CONFIG_SECLUDED_MEMORY
++							memory_object_mark_eligible_for_secluded(
++							    sr_pager->mo_control, FALSE);
++#endif /* CONFIG_SECLUDED_MEMORY */
++							map_addr = tmp_entry->vme_start;
++							vmk_flags = VM_MAP_KERNEL_FLAGS_FIXED(.vmf_overwrite = true);
++							vmk_flags.vmkf_overwrite_immutable = true;
++							vmk_flags.vmf_permanent = shared_region_make_permanent(sr,
++							    tmp_entry->max_protection);
++							vmk_flags.vmf_tpro = shared_region_tpro_protect(sr, prot);
++							kr = mach_vm_map_kernel(sr_map,
++							    vm_sanitize_wrap_addr_ref(&map_addr),
++							    tmp_entry->vme_end - tmp_entry->vme_start,
++							    0,
++							    vmk_flags,
++							    (ipc_port_t)(uintptr_t)sr_pager,
++							    0,
++							    TRUE,
++							    tmp_entry->protection,
++							    tmp_entry->max_protection,
++							    tmp_entry->inheritance);
++							if (kr != KERN_SUCCESS) {
++								sr->sr_auth_default_mapped = false;
++							}
++						} else {
++							sr->sr_auth_default_mapped = false;
++						}
++					} else {
++						sr->sr_auth_default_mapped = false;
++					}
++				} else {
++					sr->sr_auth_default_mapped = false;
++				}
++			}
++		}
+ 		kr = KERN_SUCCESS;
+ 		goto done;
+ 	}
+diff --git a/osfmk/vm/vm_shared_region_xnu.h b/osfmk/vm/vm_shared_region_xnu.h
+index 111111111111..222222222222 100644
+--- a/osfmk/vm/vm_shared_region_xnu.h
++++ b/osfmk/vm/vm_shared_region_xnu.h
+@@ -210,6 +210,8 @@ struct vm_shared_region {
+ 
+ #if __has_feature(ptrauth_calls)
+ 	bool                    sr_reslide;            /* Special shared region for suspected attacked processes */
++	bool                    sr_auth_default_mapped; /* Default jop_pid auth sections pre-mapped in sr_map */
++	uint64_t                sr_auth_default_jop_pid;
+ 	uint_t                  sr_num_auth_section;  /* num entries in sr_auth_section */
+ 	uint_t                  sr_next_auth_section; /* used while filling in sr_auth_section */
+ 	vm_shared_region_slide_info_t *sr_auth_section;
+-- 
+2.45.0

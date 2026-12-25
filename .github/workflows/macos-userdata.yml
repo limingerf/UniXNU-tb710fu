@@ -99,6 +99,12 @@ jobs:
           chmod 0644 "$fw/Adsp/adsp.mbn" "$fw/Adsp/adsp_dtb.mbn"
           test "$(md5 -q "$fw/Adsp/adsp.mbn")" = "a0686c2b0ed4b6a8a0250c31aa2bc46c"
           test "$(md5 -q "$fw/Adsp/adsp_dtb.mbn")" = "4b2480da1dbff4932c6d9f4eb40222e4"
+          # The STK6B9X sensor registry/config pack rides in the same addon at
+          # EFI/UniXNU/firmware/Adsp/sensors.pack; Tb710fuSensors pre-inflates it
+          # from the boot addon before launchd releases the addon.
+          cp assets/verified/sensors.pack "$fw/Adsp/sensors.pack"
+          chmod 0644 "$fw/Adsp/sensors.pack"
+          test "$(shasum -a 256 assets/verified/sensors.pack | awk '{print $1}')" = "27afc7f883ec2eaef81379093297fc6e9cc110fa814e18f23c62bede095e3c52"
           python3 -c 'import struct, pathlib; pathlib.Path(".work/boot-shims-out/empty.bin").write_bytes(b"NGPUADD2" + struct.pack("<IIQ", 0, 0, 24))'
           entries=(bootshim "$out/bootshim" EFI/UniXNU/firmware/Adsp "$fw/Adsp")
           if [[ "$INCLUDE_IRIS_FIRMWARE" == true ]]; then
@@ -135,7 +141,7 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
         with:
           python-version: '3.13'
       - name: Check out DarwinBoot for the packed RAM disk module
@@ -210,7 +216,7 @@ jobs:
           ref: 0c1bac3d51a3009dca1708b15a5198f4b43d057a
           path: .work/UniXNU
           persist-credentials: false
-      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # actions/setup-python v7.1.0
         with:
           python-version: '3.13'
       - name: Check out DarwinBoot for the packed RAM disk module
@@ -290,7 +296,9 @@ jobs:
       CARGO_PROFILE_RELEASE_LTO: thin
       CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '4'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
       - name: Framework at pinned revision
         run: |
           set -euo pipefail
@@ -299,7 +307,7 @@ jobs:
           git -C .work/UniXNU checkout "${UNIXNU_COMMIT}"
           git -C .work/UniXNU submodule update --init --depth 1
       - name: Cache GPU addon build intermediates
-        uses: actions/cache@v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # actions/cache v6.1.0
         with:
           path: |
             ~/Library/Caches/Homebrew
@@ -367,7 +375,7 @@ jobs:
             --budget-bytes "${GPU_ADDON_BUDGET}" \
             --publish
       - name: Upload GPU addon artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: tb710fu-gpu-addon-${{ github.run_id }}
           path: |

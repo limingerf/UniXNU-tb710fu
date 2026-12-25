@@ -22,13 +22,15 @@ struct wpa_ssid *wpa_config_get_network(struct wpa_config *config, int id);
 
 static const u8 station[6] = {2,1,2,3,4,5}, ap[6] = {2,6,7,8,9,10};
 static const u8 ssid[] = "offline-wpa";
-static const u8 rsn[] = {0x30,0x14,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,2,0,0};
-static const u8 password[] = "offline-passphrase";
+static size_t gtk_len = 16;
+static u8 rsn[] = {0x30,0x14,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,4,1,0,0,0x0f,0xac,2,0,0};
+/* Include a quote, a backslash and a UTF-8 sequence to exercise profile transport. */
+static const u8 password[] = "offline-\"\\-\xe6\xb5\x8b";
 static int user_fd, kernel_fd, stopping, finished;
 static _Atomic unsigned ptk_installs, gtk_installs, m2_seen, m4_seen, rekey_seen, authorized, wrong_key_reports;
 static uint64_t session = 0x123456789abULL, generation = 30;
 static struct wpa_ptk ptk;
-static u8 anonce[32], gtk[16], group2[16], message3[512];
+static u8 anonce[32], gtk[32], group2[32], message3[512];
 static size_t message3_length;
 static struct wpa_supplicant *supplicant;
 static int passed, open_network, wrong_password, autoselect, boot_radio_on, boot_radio_off;
@@ -98,14 +100,14 @@ static void message1(void)
 }
 static void message3_send(void)
 {
-  u8 plain[48] = {0};
+  u8 plain[64] = {0};
   os_memcpy(plain, rsn, sizeof(rsn));
   u8 *kde = plain + sizeof(rsn);
-  kde[0] = 0xdd; kde[1] = 22; kde[2] = 0; kde[3] = 0x0f; kde[4] = 0xac; kde[5] = 1;
-  kde[6] = 1; os_memcpy(kde + 8, gtk, sizeof(gtk));
-  plain[46] = 0xdd;
+  kde[0] = 0xdd; kde[1] = 6 + gtk_len; kde[2] = 0; kde[3] = 0x0f; kde[4] = 0xac; kde[5] = 1;
+  kde[6] = 1; os_memcpy(kde + 8, gtk, gtk_len);
+  kde[8 + gtk_len] = 0xdd;
   message3_length = key_message(message3, 2 | WPA_KEY_INFO_KEY_TYPE | WPA_KEY_INFO_ACK |
-    WPA_KEY_INFO_MIC | WPA_KEY_INFO_INSTALL | WPA_KEY_INFO_SECURE | WPA_KEY_INFO_ENCR_KEY_DATA, 2, plain, sizeof(plain));
+    WPA_KEY_INFO_MIC | WPA_KEY_INFO_INSTALL | WPA_KEY_INFO_SECURE | WPA_KEY_INFO_ENCR_KEY_DATA, 2, plain, 32 + gtk_len);
   /* A corrupt MIC must not install a key or open the port. */
   u8 corrupt[512]; os_memcpy(corrupt, message3, message3_length); corrupt[81] ^= 1;
   eapol(corrupt, message3_length);
@@ -115,10 +117,10 @@ static void message3_send(void)
 }
 static void group_rekey(void)
 {
-  u8 plain[24] = {0xdd,22,0,0x0f,0xac,1,2,0}, frame[512];
-  os_memcpy(plain + 8, group2, sizeof(group2));
+  u8 plain[40] = {0xdd,6 + gtk_len,0,0x0f,0xac,1,2,0}, frame[512];
+  os_memcpy(plain + 8, group2, gtk_len);
   size_t length = key_message(frame, 2 | WPA_KEY_INFO_ACK | WPA_KEY_INFO_MIC |
-    WPA_KEY_INFO_SECURE | WPA_KEY_INFO_ENCR_KEY_DATA, 4, plain, sizeof(plain));
+    WPA_KEY_INFO_SECURE | WPA_KEY_INFO_ENCR_KEY_DATA, 4, plain, 8 + gtk_len);
   eapol(frame, length);
 }
 static void transmitted(const struct nw_control_view *request)
@@ -167,10 +169,19 @@ static void install(const struct nw_control_view *request)
   assert(!nw_control_get_u32(request, NW_CONTROL_ATTR_CIPHER, &cipher));
   assert(!nw_control_get_u32(request, NW_CONTROL_ATTR_KEY_INDEX, &index));
   size_t length; const u8 *key = nw_control_get(request, NW_CONTROL_ATTR_KEY, &length);
-  assert(cipher == RSN_CIPHER_SUITE_CCMP && key && length == 16);
+  assert(key);
   if (flags & NW_CONTROL_KEY_PAIRWISE) {
+    assert(cipher == RSN_CIPHER_SUITE_CCMP && length == 16);
     assert(index == 0 && ++ptk_installs == 1 && !os_memcmp(key, ptk.tk, 16));
   } else {
+    assert(length == gtk_len);
+    assert(cipher == (length == 32 ? RSN_CIPHER_SUITE_TKIP : RSN_CIPHER_SUITE_CCMP));
+    if (length == 32) {
+      /* The supplicant swaps the AP's TX/RX Michael keys for the station. */
+      const u8 *source = index == 1 ? gtk : group2;
+      assert(!os_memcmp(key + 16, source + 24, 8));
+      assert(!os_memcmp(key + 24, source + 16, 8));
+    }
     gtk_installs++;
     if (index == 1) assert(gtk_installs == 1 && !os_memcmp(key, gtk, 16));
     else assert(index == 2 && gtk_installs == 2 && !os_memcmp(key, group2, 16));
@@ -190,10 +201,11 @@ static void *kernel(void *unused)
     unsigned operation = request.header.operation;
     switch (operation) {
     case NW_CONTROL_INFO: {
-      u8 ciphers[8]; WPA_PUT_LE32(ciphers, RSN_CIPHER_SUITE_CCMP);
+      u8 ciphers[12]; WPA_PUT_LE32(ciphers, RSN_CIPHER_SUITE_CCMP);
       WPA_PUT_LE32(ciphers + 4, RSN_CIPHER_SUITE_AES_128_CMAC);
       assert(!nw_control_put(&reply, NW_CONTROL_ATTR_MAC, station, sizeof(station)));
-      assert(!nw_control_put(&reply, NW_CONTROL_ATTR_CIPHERS, ciphers, sizeof(ciphers)));
+      WPA_PUT_LE32(ciphers + 8, RSN_CIPHER_SUITE_TKIP);
+      assert(!nw_control_put(&reply, NW_CONTROL_ATTR_CIPHERS, ciphers, gtk_len == 32 ? 12 : 8));
       assert(!nw_control_put_u32(&reply, NW_CONTROL_ATTR_MAX_SCAN_SSIDS, 16));
       if (boot_radio_on || boot_radio_off)
         assert(!nw_control_put_u32(&reply, NW_CONTROL_ATTR_OPERSTATE, 1));
@@ -215,6 +227,10 @@ static void *kernel(void *unused)
       os_memcpy(ies + count, ssid, sizeof(ssid) - 1); count += sizeof(ssid) - 1;
       u8 rates[] = {1,8,0x8c,0x12,0x98,0x24,0xb0,0x48,0x60,0x6c};
       os_memcpy(ies + count, rates, sizeof(rates)); count += sizeof(rates);
+      if (gtk_len == 32) {
+        const u8 wpa[] = {0xdd,22,0,0x50,0xf2,1,1,0,0,0x50,0xf2,2,1,0,0,0x50,0xf2,2,1,0,0,0x50,0xf2,2};
+        os_memcpy(ies + count, wpa, sizeof(wpa)); count += sizeof(wpa);
+      }
       if (!open_network) { os_memcpy(ies + count, rsn, sizeof(rsn)); count += sizeof(rsn); }
       assert(!nw_control_put(&reply, NW_CONTROL_ATTR_BSSID, ap, sizeof(ap)));
       assert(!nw_control_put(&reply, NW_CONTROL_ATTR_IE, ies, count));
@@ -343,6 +359,9 @@ static void autoselect_start(void *unused, void *unused2)
   assert(installed->ssid_len == sizeof(ssid) - 1 &&
          !os_memcmp(installed->ssid, ssid, sizeof(ssid) - 1));
   assert(installed->key_mgmt & WPA_KEY_MGMT_PSK);
+  assert(installed->key_mgmt & WPA_KEY_MGMT_FT_PSK);
+  assert(installed->key_mgmt & WPA_KEY_MGMT_SAE);
+  assert(installed->key_mgmt & WPA_KEY_MGMT_FT_SAE);
   assert(installed->psk_set);
   /* It is the selected profile, so upstream drives the association itself. */
   assert(supplicant->current_ssid == installed);
@@ -395,6 +414,7 @@ static void check(void *unused, void *unused2)
              !os_memcmp(supplicant->current_ssid->bssid, ap, ETH_ALEN));
     }
     if (open_network) {
+      assert(supplicant->current_ssid->key_mgmt & WPA_KEY_MGMT_OWE);
       assert(!ptk_installs && !gtk_installs && !m2_seen && !m4_seen && !rekey_seen && authorized);
       power_on_keeps_the_link();
       passed = 1; eloop_terminate(); return;
@@ -416,6 +436,7 @@ static void timeout(void *unused, void *unused2)
 int main(int argc, char **argv)
 {
   assert(argc == 3); open_network = !strcmp(argv[2], "open"); wrong_password = !strcmp(argv[2], "wrong");
+  if (!strcmp(argv[2], "mixed")) { rsn[7] = 2; gtk_len = 32; }
   boot_radio_on = !strcmp(argv[2], "boot-radio-on");
   boot_radio_off = !strcmp(argv[2], "boot-radio-off");
   int power_event_autoselect = !strcmp(argv[2], "autoselect");
@@ -428,7 +449,7 @@ int main(int argc, char **argv)
   user_fd = sockets[0]; kernel_fd = sockets[1];
   int wake_fd = dup(user_fd); assert(wake_fd >= 0);
   for (unsigned i = 0; i < 32; i++) anonce[i] = i + 1;
-  for (unsigned i = 0; i < 16; i++) { gtk[i] = i + 40; group2[i] = i + 80; }
+  for (unsigned i = 0; i < gtk_len; i++) { gtk[i] = i + 40; group2[i] = i + 80; }
   pthread_t thread; assert(!pthread_create(&thread, NULL, kernel, NULL));
   struct wpa_params params; os_memset(&params, 0, sizeof(params)); params.wpa_debug_level = MSG_WARNING;
   struct wpa_global *global = wpa_supplicant_init(&params); assert(global);
@@ -450,6 +471,7 @@ int main(int argc, char **argv)
   else if (boot_radio_off) puts("supplicant: queued radio-off takes precedence over startup INFO, with no profile or scan passed");
   else if (boot_radio_on) puts("supplicant: startup INFO with radio on and no power event selects the preferred network and completes the four-way handshake passed");
   else if (power_event_autoselect) puts("supplicant: radio-on event selects the system preferred network and completes the four-way handshake passed");
+  else if (gtk_len == 32) puts("supplicant: mixed WPA/RSN AP, CCMP unicast, TKIP GTK install and rekey passed");
   else if (open_network) puts("supplicant: original open-network scan/auth/assoc and authorized port, pinned BSSID, no key/EAPOL installation passed");
   else puts("supplicant: original scan/auth/assoc, pinned BSSID, passphrase PBKDF2, four-way handshake, PTK/GTK, group rekey, MIC rejection, stale-generation rejection, M3 replay without reinstall, wrong-key notification passed");
   return 0;

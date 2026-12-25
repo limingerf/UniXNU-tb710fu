@@ -13,6 +13,8 @@ private enum TB710FUControlBridge {
     static let dtwReqPath = "/Users/Shared/tb710fu_controls/dtw.req"
     static let penPath = "/Users/Shared/tb710fu_controls/pen"
     static let penReqPath = "/Users/Shared/tb710fu_controls/pen.req"
+    static let noSleepPath = "/Users/Shared/tb710fu_controls/nosleep"
+    static let noSleepReqPath = "/Users/Shared/tb710fu_controls/nosleep.req"
     static let notifyName = "com.tb710fu.controls.changed" as CFString
 
     private static func readFlag(_ path: String, defaultValue: Bool) -> Bool {
@@ -72,6 +74,15 @@ private enum TB710FUControlBridge {
     static func setPenEnabled(_ value: Bool) {
         writeFlag(penPath, value)
         writeFlag(penReqPath, value)
+    }
+
+    static func getBatteryKeepAwake() -> Bool {
+        readFlag(noSleepPath, defaultValue: false)
+    }
+
+    static func setBatteryKeepAwake(_ value: Bool) {
+        writeFlag(noSleepPath, value)
+        writeFlag(noSleepReqPath, value)
     }
 }
 
@@ -245,6 +256,40 @@ struct PenControl: ControlWidget {
     }
 }
 
+struct SetBatteryKeepAwakeIntent: SetValueIntent {
+    static var title: LocalizedStringResource = "电池防休眠"
+    @Parameter(title: "开启电池防休眠")
+    var value: Bool
+
+    func perform() async throws -> some IntentResult {
+        TB710FUControlBridge.setBatteryKeepAwake(value)
+        ControlCenter.shared.reloadControls(ofKind: "com.tb710fu.controls.nosleep")
+        return .result()
+    }
+}
+
+struct BatteryKeepAwakeValueProvider: ControlValueProvider {
+    var previewValue: Bool { false }
+    func currentValue() async throws -> Bool {
+        TB710FUControlBridge.getBatteryKeepAwake()
+    }
+}
+
+struct BatteryKeepAwakeControl: ControlWidget {
+    var body: some ControlWidgetConfiguration {
+        StaticControlConfiguration(
+            kind: "com.tb710fu.controls.nosleep",
+            provider: BatteryKeepAwakeValueProvider()
+        ) { isOn in
+            ControlWidgetToggle("电池防休眠", isOn: isOn, action: SetBatteryKeepAwakeIntent()) { active in
+                Label(active ? "开启" : "关闭", systemImage: active ? "cup.and.saucer.fill" : "moon.zzz")
+            }
+        }
+        .displayName("电池防休眠")
+        .description("电池模式下阻止系统自动休眠")
+    }
+}
+
 @main
 struct TB710FUControlsBundle: WidgetBundle {
     var body: some Widget {
@@ -253,5 +298,6 @@ struct TB710FUControlsBundle: WidgetBundle {
         TorchControl()
         DoubleTapWakeControl()
         PenControl()
+        BatteryKeepAwakeControl()
     }
 }

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: BSD-2-Clause-Patent
+﻿// SPDX-License-Identifier: BSD-2-Clause-Patent
 // The TB710FU audio service's user-facing half: the IOService whose IORegistry properties name the
 // ABI (Tb710fuAudioAbi.h) and the IOUserClient a CoreAudio HAL plugin opens to drive it.
 //
@@ -76,24 +76,31 @@ bool Tb710fuAudioUserClient::start(IOService *provider)
 {
     if (!IOUserClient::start(provider)) return false;
     device = OSDynamicCast(Tb710fuAudioDevice, provider);
-    if (device) __atomic_fetch_add(&native_tb710fu_audio_client[17], 1, __ATOMIC_RELAXED);
-    return device != nullptr;
+    if (!device) return false;
+    setProperty("IOUserClientDefaultLocking", kOSBooleanTrue);
+    __atomic_fetch_add(&native_tb710fu_audio_client[17], 1, __ATOMIC_RELAXED);
+    return true;
 }
 
 void Tb710fuAudioUserClient::stop(IOService *provider)
 {
-    if (device && startedStreams) device->startStop(startedStreams, 0);
+    Tb710fuAudioDevice *dev = device;
+    const uint32_t streams = startedStreams;
     startedStreams = 0;
     device = nullptr;
+    if (dev && streams) dev->startStop(streams, 0);
     IOUserClient::stop(provider);
 }
 
 IOReturn Tb710fuAudioUserClient::clientClose()
 {
-    if (device && startedStreams) device->startStop(startedStreams, 0);
+    Tb710fuAudioDevice *dev = device;
+    const uint32_t streams = startedStreams;
     startedStreams = 0;
     device = nullptr;
+    if (dev && streams) dev->startStop(streams, 0);
     __atomic_fetch_add(&native_tb710fu_audio_client[1], 1, __ATOMIC_RELAXED);
+    terminate();
     return kIOReturnSuccess;
 }
 
@@ -101,10 +108,13 @@ IOReturn Tb710fuAudioUserClient::clientClose()
  * together made "open=2 close=4" look like two extra closes. */
 IOReturn Tb710fuAudioUserClient::clientDied()
 {
-    if (device && startedStreams) device->startStop(startedStreams, 0);
+    Tb710fuAudioDevice *dev = device;
+    const uint32_t streams = startedStreams;
     startedStreams = 0;
     device = nullptr;
+    if (dev && streams) dev->startStop(streams, 0);
     __atomic_fetch_add(&native_tb710fu_audio_client[16], 1, __ATOMIC_RELAXED);
+    terminate();
     return kIOReturnSuccess;
 }
 
@@ -148,12 +158,17 @@ IOReturn Tb710fuAudioUserClient::externalMethod(uint32_t selector, IOExternalMet
         return device->setVolume((int32_t)first) ? kIOReturnNotReady : kIOReturnSuccess;
     case kTb710fuAudioSetMute:
         return device->setMute(first ? 1u : 0u) ? kIOReturnNotReady : kIOReturnSuccess;
-    case kTb710fuAudioStart:
-        startedStreams |= first ? first : 3u;
-        return device->startStop(first ? first : 3u, 1) ? kIOReturnNotReady : kIOReturnSuccess;
-    case kTb710fuAudioStop:
-        startedStreams &= ~(first ? first : 3u);
-        return device->startStop(first ? first : 3u, 0) ? kIOReturnNotReady : kIOReturnSuccess;
+    case kTb710fuAudioStart: {
+        const uint32_t streams = (first ? first : 3u) & 3u;
+        const int rc = device->startStop(streams, 1);
+        if (!rc) startedStreams |= streams;
+        return rc ? kIOReturnNotReady : kIOReturnSuccess;
+    }
+    case kTb710fuAudioStop: {
+        const uint32_t streams = (first ? first : 3u) & 3u;
+        startedStreams &= ~streams;
+        return device->startStop(streams, 0) ? kIOReturnNotReady : kIOReturnSuccess;
+    }
     case kTb710fuAudioCommitPlayback: {
         const int rc = device->commitPlayback(first);
         if (rc) __atomic_fetch_add(&native_tb710fu_audio_client[8], 1, __ATOMIC_RELAXED);
@@ -307,6 +322,7 @@ int Tb710fuAudioDevice::startStop(uint32_t mask, uint32_t on)
         if (on && !micHwOk) micHwInitDone = 0;
     }
     streamMask = on ? (streamMask | mask) : (streamMask & ~mask);
+    if (on && tick) tick->setTimeoutMS(kTickMs);
     const int running = graph.step == Tb710fuGraphRunning && linkReady() ? 0 : -1;
     IOLockUnlock(stateLock);
     return running;
@@ -336,8 +352,7 @@ int Tb710fuAudioDevice::commitPlayback(uint32_t chunk)
         tb710fu_audio_clear_dma(reinterpret_cast<volatile uint32_t *>(playbackVa),
                                 TB710FU_AUDIO_CHUNK_BYTES / sizeof(uint32_t));
     } else {
-        for (uint32_t i = 0; i < samples; ++i) destination[i] = source[i];
-        tb710fu_audio_apply_gain(destination, samples, volumeDb);
+        tb710fu_audio_copy_gain(destination, source, samples, volumeDb);
     }
 
     uint64_t ctr = 0;
