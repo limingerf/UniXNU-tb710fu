@@ -1,0 +1,21 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1513,6 +1513,16 @@
+     return FALSE;
+   }
+ 
++  //
++  // dualboot: when UfsDxe is active, another volume can also carry an older
++  // unixnu.toml. Prefer the volume that actually carries our Boot Android
++  // entry (vendor_boot ramdisk); skip configs without that action.
++  //
++  if (AsciiStrStr (Text, "bootandroid") == NULL) {
++    FreePool (Text);
++    return FALSE;
++  }
++
+   Config->Volume = Volume;
+   Status         = TomlParse (Text, Size, &Root, Error, sizeof (Error));
+   FreePool (Text);
+

@@ -1,0 +1,83 @@
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Internal.h b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+--- a/package/UniXNUPkg/Library/UniXNULib/Internal.h
++++ b/package/UniXNUPkg/Library/UniXNULib/Internal.h
+@@ -203,7 +203,8 @@
+   UniXNUActionReset,
+   UniXNUActionShutdown,
+   UniXNUActionExit,
+-  UniXNUActionTools
++  UniXNUActionTools,
++  UniXNUActionBootAndroid
+ } UNIXNU_ACTION;
+ 
+ typedef struct {
+
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Config.c b/package/UniXNUPkg/Library/UniXNULib/Config.c
+--- a/package/UniXNUPkg/Library/UniXNULib/Config.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Config.c
+@@ -1150,6 +1150,8 @@
+       Entry->Action = UniXNUActionExit;
+     } else if (AsciiStrCmp (Action, "tools") == 0) {
+       Entry->Action = UniXNUActionTools;
++    } else if (AsciiStrCmp (Action, "bootandroid") == 0) {
++      Entry->Action = UniXNUActionBootAndroid;
+     } else {
+       ConfigError (Config, "%a: unknown action '%a'", Origin, Action);
+     }
+
+diff --git a/package/UniXNUPkg/Library/UniXNULib/Boot.c b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+--- a/package/UniXNUPkg/Library/UniXNULib/Boot.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Boot.c
+@@ -9,6 +9,7 @@
+ 
+ #include <Guid/Fdt.h>
+ #include <Protocol/UniXNULoader.h>
++#include <Library/Tb710fuBootSlotLib.h>
+ 
+ STATIC
+ EFI_STATUS
+@@ -28,6 +29,23 @@
+     case UniXNUActionExit:
+       UniXNULog ("action: exit");
+       return EFI_SUCCESS;
++    case UniXNUActionBootAndroid:
++    {
++      TB710FU_SLOT_APPLY_RESULT  SlotResult;
++      EFI_STATUS                 SlotStatus;
++
++      UniXNULog ("action: bootandroid: switching active slot to A");
++      ZeroMem (&SlotResult, sizeof (SlotResult));
++      SlotStatus = Tb710fuSlotSetActive (TB710FU_SLOT_A, FALSE, &SlotResult);
++      if (EFI_ERROR (SlotStatus)) {
++        UniXNULog ("action: bootandroid: slot switch failed: %r", SlotStatus);
++        return SlotStatus;
++      }
++      (VOID)Tb710fuBootSlotWriteBcb ("", NULL);
++      UniXNULog ("action: bootandroid: active slot A (%u partitions), cold reset", (UINT32)SlotResult.PartitionCount);
++      gRT->ResetSystem (EfiResetCold, EFI_SUCCESS, 0, NULL);
++      break;
++    }
+     default:
+       break;
+   }
+
+diff --git a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+--- a/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
++++ b/package/UniXNUPkg/Library/UniXNULib/UniXNULib.inf
+@@ -31,6 +31,7 @@
+ [Packages]
+   MdePkg/MdePkg.dec
+   UniXNUPkg/UniXNUPkg.dec
++  tb710fuPkg/tb710fuPkg.dec
+ 
+ [LibraryClasses]
+   BaseLib
+@@ -44,6 +45,7 @@
+   UefiBootServicesTableLib
+   UefiLib
+   UefiRuntimeServicesTableLib
++  Tb710fuBootSlotLib
+ 
+ [Guids]
+   gEfiFileInfoGuid                ## CONSUMES
+

@@ -53,7 +53,41 @@ tool = "scripts/prelink-tb710fu-kernel.py"
 [package.defconfig]
 "macos-27.3-26C5035r" = "tb710fu_macos_defconfig"
 
-# UEFI lives in the dedicated unixnu-tb710uefi repository.
+[firmware]
+config = "tb710fu"
+dsc = "Platforms/Lenovo/tb710fuPkg/tb710fu.dsc"
+fd = "Build/tb710fuPkg/{target}_CLANGPDB/FV/SILICIUM_UEFI.fd"
+preflight = ["scripts/check-tb710fu-firmware.py"]
+# Binaries is the Project-Silicium/Device-Binaries tree. Only the opt-in
+# TB710FU_ENABLE_UFS build reads it (Binaries/giulia holds the stock Qualcomm
+# DXE set); tools/ci_firmware.py clones it itself for --ufs and creates an
+# empty Binaries/tb710fu for the other variants, so it is deliberately NOT in
+# this submodule list (build firmware would otherwise try to re-init it and
+# collide with the materialised directory).
+submodules = ["Common/Mu", "Common/Mu_OEM_Sample", "Silicium-ACPI", "Silicon/Silicium/OpensslPkg/Library/OpensslLib/openssl"]
+patches = ["Resources/MuPatches/Gic-Spurious.patch"]
+packages = [
+  "{uefi}", "{uefi}/Platforms/Lenovo", "{tree}/package",
+  "{tree}/drivers/DarwinBoot", "{edk2}",
+  "{uefi}/Common/Mu", "{uefi}/Common/Mu_OEM_Sample",
+  # QrEncoderLib (OneSend log transfer) lives under Common/Mu/MsGraphicsPkg.
+  "{uefi}/Common/Mu/MsGraphicsPkg",
+  "{uefi}/Silicon/Qualcomm", "{uefi}/Silicon/Silicium",
+  "{uefi}/Silicium-ACPI", "{uefi}/Silicium-ACPI/Platforms/Lenovo",
+  "{uefi}/Silicium-ACPI/Silicon/Qualcomm",
+  # Board-named view of the published Qualcomm module set. tools/ci_firmware.py
+  # --ufs creates Binaries/tb710fu from the tracked Binaries/giulia tree before
+  # the build; the default gate never references it.
+  "{uefi}/Binaries/tb710fu",
+]
+
+[firmware.defines]
+# Integer model index used by the pinned canonical host builder; this board has one model.
+DEVICE_MODEL = "0"
+ENABLE_SECUREBOOT = "0"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+BUILDID_STRING = "tb710fu-clean-development"
 
 # [userdata] GPT geometry measured on the device in TWRP (sgdisk --print on
 # /dev/block/sda, 4096-byte logical sectors). userdata is partition 14, the
@@ -180,7 +214,7 @@ partially-occluded-display = 0
 
 [payload.adt]
 chip_id = "0x6050"
-owned_memory_size = "0x180000000"
+owned_memory_size = "0x280000000"
 owned_memory_excluded_ranges = 64
 owned_memory_outside_ranges = 64
 owned_memory_outside_reserved = ["0xa6100000:0xf00000", "0xd0000000:0x10000", "0x880000000:0x200000"]
