@@ -245,6 +245,12 @@ The kernel started at 0 dB and only received a new gain when the slider moved.
 PL262 stores the scalar and mute flag together under `Tb710fuSpeakersUID.output.v1`
 using the AudioServerPlugIn host's storage callbacks. On first install or an invalid
 record the device defaults to 0% and muted. Microphone gain is independent.
+Because host storage alone proved fragile on ported boots, every applied change
+also updates an atomic backup plist at
+`/Library/Preferences/Audio/com.tb710fu.speaker-state.plist` on the persistent
+Data volume, which is used only when host storage is absent or invalid. An applied
+volume/mute change always returns success to CoreAudio even if persistence fails,
+so volume keys do not roll back; a failed hardware apply is never persisted.
 
 The HAL maps the shared region with `IOConnectMapMemory64` and applies the saved pair
 at initialization and before the first stream starts. Muted output is silenced before
@@ -253,8 +259,11 @@ outside the audio loop and the state mutex. The status field `volume_db` reports
 positive magnitude of attenuation, so a value of 36 means −36 dB.
 
 Build the bundle on the tablet with `python3 scripts/build-tb710fu-audio-hal.py OUTDIR`.
-Include its three files in the boot addon and its CDHash in the trust cache.
-The boot installer can restore the bundled version over a local file replacement.
+Include its three files in the boot addon under `Library/Audio/Plug-Ins/HAL/`
+(the macOS addon installer writes `Library/` entries to `/Library/`) and its
+CDHash in the trust cache. Updating only `kernel.macho` in `vendor_boot` leaves
+the old bundled HAL in place, and the boot installer restores that bundled
+version over a local file replacement on Data.
 The [mock host test](../tests/tb710fu_audio_output_test.c) covers missing and corrupt
 records, gain and mute order, a late service, failed writes and failed stream starts.
 

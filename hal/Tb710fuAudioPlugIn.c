@@ -5,6 +5,8 @@
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
 #include <math.h>
@@ -12,6 +14,8 @@
 #include <stdatomic.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include "Tb710fuAudioAbi.h"
 
@@ -236,30 +240,129 @@ static Float32 dbToScalar(Float32 db)
 }
 
 #define kOutputStateKey CFSTR(kDeviceUID ".output.v1")
+#ifndef TB710FU_OUTPUT_STATE_FILE
+#define TB710FU_OUTPUT_STATE_FILE "/Library/Preferences/Audio/com.tb710fu.speaker-state.plist"
+#endif
 
-/* CoreAudio owns persistent storage. Reject incomplete pairs rather than combining a
- * saved volume with a guessed mute flag. Access the host only outside gLock. */
-static void loadOutputState(AudioServerPlugInHostRef host, Float32 *volume, UInt32 *mute)
+static Float32 gLastSavedVolume = 0.0f;
+static UInt32 gLastSavedMute = 1u;
+static int gHaveLastSaved = 0;
+
+static int readPairFromDict(CFTypeRef obj, Float32 *volume, UInt32 *mute)
 {
-    CFPropertyListRef saved = NULL;
-    *volume = 0.0f;
-    *mute = 1;
-    if (!host || !host->CopyFromStorage) return;
-    OSStatus rc = host->CopyFromStorage(host, kOutputStateKey, &saved);
-    if (!saved) return;
-    if (rc == kAudioHardwareNoError && CFGetTypeID(saved) == CFDictionaryGetTypeID()) {
-        CFTypeRef v = CFDictionaryGetValue(saved, CFSTR("volume"));
-        CFTypeRef m = CFDictionaryGetValue(saved, CFSTR("muted"));
-        Float64 value;
-        if (v && CFGetTypeID(v) == CFNumberGetTypeID() &&
-            m && CFGetTypeID(m) == CFBooleanGetTypeID() &&
-            CFNumberGetValue(v, kCFNumberFloat64Type, &value) &&
-            isfinite(value) && value >= 0.0 && value <= 1.0) {
-            *volume = (Float32)value;
-            *mute = CFBooleanGetValue(m);
+    if (!obj || CFGetTypeID(obj) != CFDictionaryGetTypeID()) return 0;
+    CFDictionaryRef dict = (CFDictionaryRef)obj;
+    CFTypeRef v = CFDictionaryGetValue(dict, CFSTR("volume"));
+    CFTypeRef m = CFDictionaryGetValue(dict, CFSTR("muted"));
+    Float64 value = 0.0;
+    if (!v || CFGetTypeID(v) != CFNumberGetTypeID() ||
+        !m || CFGetTypeID(m) != CFBooleanGetTypeID() ||
+        !CFNumberGetValue(v, kCFNumberFloat64Type, &value) ||
+        !isfinite(value) || value < 0.0 || value > 1.0) return 0;
+    *volume = (Float32)value;
+    *mute = CFBooleanGetValue(m) ? 1u : 0u;
+    return 1;
+}
+
+/* Direct atomic file backup on the persistent Data volume. Unlike
+ * CFPreferencesAppSynchronize this does not depend on cfprefsd reachability or
+ * a per-user domain inside the coreaudiod sandbox. Caller holds gStorageLock. */
+static int readBackupState(Float32 *volume, UInt32 *mute)
+{
+    int fd = open(TB710FU_OUTPUT_STATE_FILE, O_RDONLY | O_NOFOLLOW);
+    if (fd < 0) return 0;
+    uint8_t buf[4096];
+    size_t used = 0;
+    ssize_t n = 0;
+    while (used < sizeof(buf) &&
+           (n = read(fd, buf + used, sizeof(buf) - used)) > 0) {
+        used += (size_t)n;
+    }
+    close(fd);
+    if (n < 0 || used == 0 || used == sizeof(buf)) return 0;
+
+    int ok = 0;
+    CFDataRef data = CFDataCreate(kCFAllocatorDefault, buf, (CFIndex)used);
+    if (data) {
+        CFPropertyListRef pl = CFPropertyListCreateWithData(
+            kCFAllocatorDefault, data, kCFPropertyListImmutable, NULL, NULL);
+        if (pl) {
+            ok = readPairFromDict(pl, volume, mute);
+            CFRelease(pl);
+        }
+        CFRelease(data);
+    }
+    return ok;
+}
+
+static int writeBackupState(Float32 volume, UInt32 mute)
+{
+    int ok = 0;
+    CFNumberRef v = CFNumberCreate(NULL, kCFNumberFloat32Type, &volume);
+    if (!v) return 0;
+    const void *keys[] = {CFSTR("volume"), CFSTR("muted")};
+    const void *values[] = {v, mute ? kCFBooleanTrue : kCFBooleanFalse};
+    CFDictionaryRef pair = CFDictionaryCreate(NULL, keys, values, 2,
+        &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFRelease(v);
+    if (!pair) return 0;
+    CFDataRef data = CFPropertyListCreateData(
+        kCFAllocatorDefault, pair, kCFPropertyListBinaryFormat_v1_0, 0, NULL);
+    CFRelease(pair);
+    if (!data) return 0;
+
+    const char *tmpPath = TB710FU_OUTPUT_STATE_FILE ".tmp";
+    int fd = open(tmpPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) {
+        const uint8_t *bytes = CFDataGetBytePtr(data);
+        const size_t size = (size_t)CFDataGetLength(data);
+        size_t written = 0;
+        while (written < size) {
+            ssize_t n = write(fd, bytes + written, size - written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) break;
+            written += (size_t)n;
+        }
+        if (written == size) (void)fsync(fd);
+        if (close(fd) == 0 && written == size && size > 0 &&
+            rename(tmpPath, TB710FU_OUTPUT_STATE_FILE) == 0) {
+            ok = 1;
+        } else {
+            (void)unlink(tmpPath);
         }
     }
-    CFRelease(saved);
+    CFRelease(data);
+    return ok;
+}
+
+/* Prefer CoreAudio host storage, then the atomic Data-volume backup when host
+ * storage is missing, fails, or has an incomplete pair. Reject partial pairs
+ * rather than combining a saved volume with a guessed mute flag. Host callbacks
+ * run outside gLock. */
+static void loadOutputState(AudioServerPlugInHostRef host, Float32 *volume, UInt32 *mute)
+{
+    Float32 loadedVolume = 0.0f;
+    UInt32 loadedMute = 1u;
+    int loaded = 0;
+    pthread_mutex_lock(&gStorageLock);
+    if (host && host->CopyFromStorage) {
+        CFPropertyListRef saved = NULL;
+        OSStatus rc = host->CopyFromStorage(host, kOutputStateKey, &saved);
+        if (rc == kAudioHardwareNoError && saved &&
+            readPairFromDict(saved, &loadedVolume, &loadedMute)) {
+            loaded = 1;
+        }
+        if (saved) CFRelease(saved);
+    }
+    if (!loaded) {
+        loaded = readBackupState(&loadedVolume, &loadedMute);
+    }
+    *volume = loadedVolume;
+    *mute = loadedMute;
+    gLastSavedVolume = loadedVolume;
+    gLastSavedMute = loadedMute;
+    gHaveLastSaved = loaded;
+    pthread_mutex_unlock(&gStorageLock);
 }
 
 static OSStatus saveOutputState(void)
@@ -281,11 +384,21 @@ static OSStatus saveOutputState(void)
         CFDictionaryRef pair = CFDictionaryCreate(NULL, keys, values, 2,
             &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
         if (pair) {
+            int backupOk = 0;
             if (host && host->WriteToStorage) {
                 rc = host->WriteToStorage(host, kOutputStateKey, pair);
                 if (rc != kAudioHardwareNoError)
                     rc = host->WriteToStorage(host, kOutputStateKey, pair);
             }
+            if (!gHaveLastSaved || gLastSavedVolume != volume || gLastSavedMute != mute) {
+                backupOk = writeBackupState(volume, mute);
+            }
+            if (backupOk || rc == kAudioHardwareNoError) {
+                gLastSavedVolume = volume;
+                gLastSavedMute = mute;
+                gHaveLastSaved = 1;
+            }
+            if (rc != kAudioHardwareNoError && backupOk) rc = kAudioHardwareNoError;
             CFRelease(pair);
         }
         CFRelease(v);
@@ -946,8 +1059,13 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef d, AudioObjectID obj,
     int applied = !gShared || applyOutputStateLocked();
     if (!applied) gMuted = 1;
     pthread_mutex_unlock(&gLock);
-    OSStatus saved = saveOutputState();
-    return applied ? saved : kAudioHardwareUnspecifiedError;
+    /* Never report a storage write failure for an already applied change:
+     * CoreAudio volume keys treat a failed setter as a rollback trigger. A
+     * failed hardware apply is not persisted either, so the next boot keeps
+     * the last good pair rather than a transient forced-mute state. */
+    if (!applied) return kAudioHardwareUnspecifiedError;
+    (void)saveOutputState();
+    return kAudioHardwareNoError;
 }
 
 static OSStatus StartIO(AudioServerPlugInDriverRef d, AudioObjectID obj, UInt32 clientId)

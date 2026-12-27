@@ -37,7 +37,7 @@
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>1</string>
+	<string>2</string>
 	<key>CFPlugInFactories</key>
 	<dict>
 		<key>9B2D7E41-6C3A-4F82-A510-3E7D1B9C4A62</key>
