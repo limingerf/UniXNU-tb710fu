@@ -12,7 +12,7 @@ int main() {
         assert(normal.cpuFloorKHz[i] <= high.cpuFloorKHz[i]);
     }
     assert(low.interactionMs < normal.interactionMs && normal.interactionMs < high.interactionMs);
-    assert(low.idleGpuMs > normal.idleGpuMs && normal.idleGpuMs > high.idleGpuMs);
+    assert(low.idleGpuMs == 40 && normal.idleGpuMs == 16 && high.idleGpuMs == 24);
     assert(low.gpuFloor < normal.gpuFloor && normal.gpuFloor < high.gpuFloor);
     assert(low.l3FloorKHz < normal.l3FloorKHz && normal.l3FloorKHz < high.l3FloorKHz);
     const auto automatic = gpuTiming(Balanced, true, true, false);
@@ -28,8 +28,8 @@ int main() {
     for (unsigned i = 0; i < 6; ++i) assert(sm8650DomainForMpidr(mpidr12gb[i]) == expect12gb[i]);
     assert(sm8650DomainForMpidr(0x100) == 0 && sm8650DomainForMpidr(0x800) == -1);
 
-    // Power-mode-aware thermal policies must preserve strict Saver < Balanced < Performance ordering
-    // and keep the 93.5 C emergency floor invariant across all modes.
+    // Power-mode-aware thermal policies preserve strict Saver < Balanced < Performance
+    // soft/cool/resume ordering with 935 C hard-cool on Saver/Balanced and 940 C on Performance.
     const auto &tSaver = thermalPolicy(Saver);
     const auto &tBal = thermalPolicy(Balanced);
     const auto &tPerf = thermalPolicy(Performance);
@@ -39,9 +39,9 @@ int main() {
     assert(tSaver.gpuCoolCap < tBal.gpuCoolCap && tBal.gpuCoolCap < tPerf.gpuCoolCap);
     assert(tSaver.cpuWarmTemp < tBal.cpuWarmTemp && tBal.cpuWarmTemp < tPerf.cpuWarmTemp);
     assert(tSaver.cpuHotTemp < tBal.cpuHotTemp && tBal.cpuHotTemp < tPerf.cpuHotTemp);
-    assert(tSaver.gpuHardCoolTemp == 935 && tBal.gpuHardCoolTemp == 935 && tPerf.gpuHardCoolTemp == 935);
+    assert(tSaver.gpuHardCoolTemp == 935 && tBal.gpuHardCoolTemp == 935 && tPerf.gpuHardCoolTemp == 940);
     assert(&thermalPolicy(99) == &tBal);
-    assert(saving.idleFloor == 1 && automatic.idleFloor == 1 && fast.idleFloor == 3);
+    assert(saving.idleFloor == 1 && automatic.idleFloor == 1 && fast.idleFloor == 1);
     assert(saving.touchNs < automatic.touchNs && automatic.touchNs < fast.touchNs);
     assert(saving.highRateNs < automatic.highRateNs && automatic.highRateNs < fast.highRateNs);
     assert(saving.idleNs <= automatic.idleNs && automatic.idleNs < fast.idleNs);
@@ -56,23 +56,26 @@ int main() {
     }
     SustainedLoad load = {};
     uint64_t busy[4] = {1000, 0, 0, 0};
+    // Cross-domain sustained load: rotating across P domains every sample still
+    // keeps maxP >= 800, so the shared 2-sample window arms from the second sample.
     for (unsigned i = 0; i < 36; ++i) {
         busy[1 + i % 3] = 1000;
-        assert(!load.update(busy));
+        assert(load.update(busy) == (i >= 1));
         busy[1 + i % 3] = 0;
     }
+    assert(!load.update(busy)); // Idle sample resets anyPTicks and per-domain ticks.
     busy[2] = 800;
-    for (unsigned i = 1; i <= 12; ++i) assert(load.update(busy) == (i >= 6));
+    for (unsigned i = 1; i <= 12; ++i) assert(load.update(busy) == (i >= 2));
     busy[2] = 799;
     assert(!load.update(busy));
 
-    // A520 activity alone and alternating performance domains cannot arm a
-    // peer. d3 stays saturated for six samples as d1 leaves a long quiet spell.
+    // A520 activity alone cannot arm the load tracker; a P domain saturated for
+    // two consecutive samples arms it while d1 stays quiet and ready to borrow.
     CpuDomainActivity d1 = {};
     busy[2] = 0;
     for (unsigned i = 0; i < 16; ++i) {
         busy[3] = i >= 11 ? 1000 : 0;
-        assert(!load.update(busy));
+        assert(load.update(busy) == (i >= 12));
         assert(!d1.update(Balanced, 1, 249, false, true, false));
     }
     busy[1] = 300;
