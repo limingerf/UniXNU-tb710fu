@@ -49,6 +49,8 @@ C_SOURCES = [PACKAGE / name for name in (
     'Tb710fuHid.c',
     'Tb710fuSpmi.c',
     'Tb710fuKeys.c',
+    'Tb710fuPogoTrackpad.c',
+    'Tb710fuPogoLed.c',
 )]
 BSD_SOURCES = [PACKAGE / 'Tb710fuBacklightControl.c']
 CPP_SOURCES = [PACKAGE / name for name in (
@@ -58,9 +60,9 @@ CPP_SOURCES = [PACKAGE / name for name in (
 HEADERS = [PACKAGE / name for name in (
     'Tb710fuStandby.h', 'Tb710fuInputHardware.h', 'Tb710fuInputConfig.h', 'Tb710fuInputHidSlots.h',
     'Tb710fuInput.h', 'Tb710fuMem.h', 'Tb710fuGeni.h', 'GeniI2c.h', 'Tb710fuPogo.h',
+    'Tb710fuPogoTrackpad.h', 'Tb710fuPogoLed.h',
     'Tb710fuBacklightCore.h', 'Tb710fuBacklightControl.h', 'Tb710fuNvt.h', 'Tb710fuNvtFirmware.h',
     'Tb710fuTracker.h', 'Tb710fuHid.h', 'Tb710fuSpmi.h', 'Tb710fuKeys.h',
-    'Opd2515TouchProto.h', 'Opd2515TouchGesture.h', 'Opd2515KbdProto.h',
 )]
 
 # The table is generated from this image; check-tb710fu-input-host.py re-proves it.
@@ -76,8 +78,18 @@ NAMED_SLOTS = (
     ('GetMetaClass', 7, None),  # clang pins getMetaClass to diversity 0xfffc
     ('Start', 190, '_ZN9IOService5startEPS_'),
     ('Stop', 191, '_ZN9IOService4stopEPS_'),
+    ('NewTransportString', 275, '_ZNK11IOHIDDevice18newTransportStringEv'),
+    ('NewManufacturerString', 276, '_ZNK11IOHIDDevice21newManufacturerStringEv'),
+    ('NewProductString', 277, '_ZNK11IOHIDDevice16newProductStringEv'),
+    ('NewVendorID', 278, '_ZNK11IOHIDDevice17newVendorIDNumberEv'),
+    ('NewProductID', 279, '_ZNK11IOHIDDevice18newProductIDNumberEv'),
+    ('NewVersionNumber', 280, '_ZNK11IOHIDDevice16newVersionNumberEv'),
     ('NewReportDescriptor', 284, '_ZNK11IOHIDDevice19newReportDescriptorEPP18IOMemoryDescriptor'),
     ('HandleReport', 285, '_ZN11IOHIDDevice12handleReportEP18IOMemoryDescriptor15IOHIDReportTypej'),
+    ('GetReport', 286, '_ZN11IOHIDDevice9getReportEP18IOMemoryDescriptor15IOHIDReportTypej'),
+    ('SetReport', 287, '_ZN11IOHIDDevice9setReportEP18IOMemoryDescriptor15IOHIDReportTypej'),
+    ('NewSerialNumberString', 295, '_ZNK11IOHIDDevice21newSerialNumberStringEv'),
+    ('NewLocationIDNumber', 296, '_ZNK11IOHIDDevice19newLocationIDNumberEv'),
 )
 
 

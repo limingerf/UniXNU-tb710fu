@@ -5,6 +5,9 @@
 
 #include "Tb710fuBacklightControl.h"
 #include "Tb710fuInput.h"
+#include "Tb710fuPogoLed.h"
+
+extern int tb710fu_pogo_led_status_snapshot(struct tb710fu_pogo_led_status *out);
 
 static int panel_brightness_sysctl SYSCTL_HANDLER_ARGS
 {
@@ -153,3 +156,19 @@ static int pogo_attached_sysctl SYSCTL_HANDLER_ARGS
 SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_attached,
     CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
     NULL, 0, pogo_attached_sysctl, "I", "TB710FU Pogo keyboard plug sensor GPIO81 (1=attached 0=detached -1=unmapped)");
+
+static int pogo_led_status_sysctl SYSCTL_HANDLER_ARGS
+{
+    (void)oidp;
+    (void)arg1;
+    (void)arg2;
+    struct tb710fu_pogo_led_status status;
+    const int error = tb710fu_pogo_led_status_snapshot(&status);
+    if (error) return error;
+    return SYSCTL_OUT(req, &status, sizeof(status));
+}
+
+SYSCTL_PROC(_kern, OID_AUTO, tb710fu_pogo_led_status,
+    CTLTYPE_STRUCT | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
+    NULL, 0, pogo_led_status_sysctl, "S,tb710fu_pogo_led_status",
+    "TB710FU Pogo LED host value, applied value and link/send counters");
