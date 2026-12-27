@@ -23,6 +23,7 @@
 
 #include "CdcBoardPower.h"
 #include "CdcDwc3.h"
+#include "CdcUsbPower.h"
 #include "CdcHardware.h"
 #include "CdcKernelTap.h"
 #include "CdcQcomRpmh.h"
@@ -1789,6 +1790,16 @@ static volatile uint32_t gCdcHostPaused = 0;
 static volatile uint32_t gCdcSleepPause = 0;
 static volatile uint32_t gCdcSleepPaused = 0;
 static volatile uint32_t gCdcWorkerStopped = 0;
+static uint32_t gUsbSession;
+
+// Only the CDC worker touches DWC3. A battery refresh spanning a reset,
+// suspend or OTG handoff must not reuse the previous host's power budget.
+uint32_t tb710fu_cdc_usb_session(void)
+{
+    if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
+        __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) return 0;
+    return __atomic_load_n(&gUsbSession, __ATOMIC_ACQUIRE);
+}
 
 static void cdc_worker(void *argument, wait_result_t wait_result)
 {
@@ -1926,9 +1937,11 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
         // which ticks every 125 us and previously flooded the 64 KiB log ring.
         uint32_t last_dsts_link = cdc_read(gCdc.dwc, 0xc70c) & ((0xfu << 18) | 7u);
         uint64_t last_events = 0;
+        uint32_t session = 0;
         while (gCdc.controller.running && !gCdc.controller.failed) {
             if (__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE) ||
                 __atomic_load_n(&gCdcSleepPause, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&gUsbSession, 0u, __ATOMIC_RELEASE);
                 const int for_sleep = !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE);
                 struct tb710fu_dwc3_ops saved_ops = gCdc.controller.ops;
                 IOLog("TB710FU CDC: %s dctl=%08x dsts=%08x count=%08x last=%08x\n",
@@ -1981,7 +1994,14 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                       (unsigned)gCdc.controller.reset_stage, cdc_read(gCdc.dwc, 0xc70c));
                 continue;
             }
+            const uint64_t resets = gCdc.controller.resets;
             tb710fu_dwc3_poll(&gCdc.controller);
+            if (!tb710fu_dwc3_usb_active(&gCdc.controller)) {
+                __atomic_store_n(&gUsbSession, 0u, __ATOMIC_RELEASE);
+            } else if (!__atomic_load_n(&gUsbSession, __ATOMIC_RELAXED) || resets != gCdc.controller.resets) {
+                if (++session == 0u) ++session;
+                __atomic_store_n(&gUsbSession, session, __ATOMIC_RELEASE);
+            }
             if (gCdc.controller.failed && recovery_attempts < 8u &&
                 !__atomic_load_n(&gCdcHostYield, __ATOMIC_ACQUIRE)) {
                 ++recovery_attempts;
@@ -2076,7 +2096,10 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
             if (!yield_marked) cdc_lane_op(NULL, "cdcblk");
             static uint64_t idle_ev = 0;
             static unsigned idle_ticks = 0;
-            if (gCdc.controller.configured && !gPendingCmd &&
+            // After the early enumeration window, a disconnected port can
+            // use the same idle cadence as a quiet configured console.
+            // CONNECT_DONE immediately returns enumeration to the fast path.
+            if ((!gCdc.controller.connected || gCdc.controller.configured) && !gPendingCmd &&
                 gCdc.controller.events == idle_ev) {
                 if (idle_ticks < 25u) ++idle_ticks;
             } else {
@@ -2096,6 +2119,7 @@ static void cdc_worker(void *argument, wait_result_t wait_result)
                 cdc_checkpoint("cdcwake");
             }
         }
+        __atomic_store_n(&gUsbSession, 0u, __ATOMIC_RELEASE);
         cdc_checkpoint("cdcstop");
         IOLog("TB710FU CDC: worker stopped: %s yield=%u dctl=%08x dsts=%08x count=%08x last=%08x\n",
               gCdc.controller.failure ? gCdc.controller.failure : "stopped",

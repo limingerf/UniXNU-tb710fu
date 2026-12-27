@@ -5,8 +5,7 @@
  * changed. This is the message codec, the refresh cycle (one request in flight, the next one only when it is
  * answered or the owner's timer gives up on it) and the mapping to what macOS reads from a power source. No I/O,
  * no waits: the owner sends the bytes and feeds back what arrives. Charging itself stays with the DSP firmware;
- * the only setting written here is the USB input current limit on a computer's port, and only when a boot
- * argument asks for it.
+ * the only setting written here is the USB input current limit on a computer's port.
  *
  * Provenance:
  *  - Channel, protection domain and the child node "qcom,battery_charger": this board's live DTB
@@ -65,8 +64,9 @@ typedef struct {
     uint32_t cycles_done, responses, notifications, errors, timeouts, ignored;
     uint32_t refresh_wanted;      /* a notification asked for a new cycle while one ran */
     int last_timeout;             /* the field the last timeout skipped, -1 none */
-    /* the input current limit on a computer's port: what a standard port (SDP) gets, 0 to leave the firmware's;
-     * the port type the tries count for; the value due to be sent, the one in flight, tries, sets, the last result */
+    /* A nonzero session enables automatic USB2 SDP budgeting. Explicit
+     * usb-sdp-ma instead uses the existing manual policy (0 disables both). */
+    uint32_t usb_session, sample_session;
     uint32_t sdp_limit_ua;
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
@@ -82,7 +82,7 @@ typedef struct {
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
-    int raw_mah, full_mah, design_mah, cycles;
+    int raw_mah, full_mah, design_mah, cycles, cycles_valid;
     int time_to_empty_min, time_to_full_min;  /* -1 unknown */
     int adapter_type;             /* POWER_SUPPLY_USB_TYPE, 0 unknown */
     int adapter_mv, adapter_ma;
@@ -94,6 +94,7 @@ typedef struct {
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void tb710fu_battmgr_init(Tb710fuBattmgr *b);
+void tb710fu_battmgr_usb_session(Tb710fuBattmgr *b, uint32_t session);
 /* The notification enable request (sent once the channel is up). */
 uint32_t tb710fu_battmgr_enable_request(uint8_t out[TB710FU_BATTMGR_ENABLE_BYTES]);
 /* Starts a refresh cycle (no effect while one runs: it is remembered and runs after). slow: also the fields that

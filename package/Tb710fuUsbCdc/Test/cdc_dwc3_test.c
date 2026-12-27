@@ -341,8 +341,10 @@ static void configure(struct fixture *f)
     status(f, 1);
     setup(f, 0, 9, 1, 0, 0);
     assert(!f->core.configured && !f->active[2]);
+    assert(!tb710fu_dwc3_usb_active(&f->core));
     status(f, 1);
     assert(f->core.configured && f->active[2] && f->length[2] == f->core.packet_size);
+    assert(tb710fu_dwc3_usb_active(&f->core));
 }
 
 static void test_enumeration_and_normal_host_reset(void)
@@ -364,14 +366,24 @@ static void test_enumeration_and_normal_host_reset(void)
     assert(!f.core.failed && f.starts[0] == setup_starts);
     read_request(&f, 0x0100, 0, 18, 18);
     read_request(&f, 0x0200, 0, 9, 9);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250); // 500 mA in USB2 units
     read_request(&f, 0x0200, 0, 255, 67);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250);
     assert(f.device[TB710FU_DWC3_CONTROL + 57] == 0 && f.device[TB710FU_DWC3_CONTROL + 58] == 2);
     read_request(&f, 0x0600, 0, 10, 10);
     read_request(&f, 0x0700, 0, 67, 67);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250);
     assert(f.device[TB710FU_DWC3_CONTROL + 57] == 64 && f.device[TB710FU_DWC3_CONTROL + 58] == 0);
     configure(&f);
     assert(f.core.packet_size == 512 && !f.active[3]);
     assert(f.sync_cpu && f.sync_device && !f.core.failed);
+    f.regs[0xc70c / 4] = 3u << 18; // suspended, configuration retained
+    assert(!tb710fu_dwc3_usb_active(&f.core));
+    f.regs[0xc70c / 4] = 0;
+    assert(tb710fu_dwc3_usb_active(&f.core));
+    device_event(&f, 1);
+    tb710fu_dwc3_poll(&f.core);
+    assert(!tb710fu_dwc3_usb_active(&f.core));
 }
 
 static void test_full_speed_and_bounded_control_strings(void)
@@ -384,6 +396,7 @@ static void test_full_speed_and_bounded_control_strings(void)
     connect(&f, 1);
     read_request(&f, 0x0200, 0, 255, 67);
     assert(f.device[TB710FU_DWC3_CONTROL + 57] == 64);
+    assert(f.device[TB710FU_DWC3_CONTROL + 8] == 250);
     setup(&f, 0x80, 6, 0x0303, 0x0409, 255);
     assert(f.active[1] && f.length[1] == 62);
     complete(&f, 1, 62, 0);

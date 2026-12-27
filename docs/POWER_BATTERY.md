@@ -33,7 +33,9 @@ TB710FU has no direct AP-side fuel-gauge or charger ADC node; battery and USB-C 
 ## 4. Boot Arguments & Verification
 
 - `adsp=1` (read-only survey) / `adsp=2` (start ADSP + GLINK, required for battery/audio/sensors).
-- `battery=1` (enable `IOPMPowerSource` + UCSI), `tb710fu-ucsi=0` (disable UCSI), `adsp-fw=DIR` (override firmware path), `usb-sdp-ma=N` (`0..3000` mA SDP limit, default `0`).
+- `battery=1` enables `IOPMPowerSource` and UCSI. Use `tb710fu-ucsi=0` to disable UCSI or `adsp-fw=DIR` to override the firmware path.
+- With `usb-sdp-ma` omitted, a configured, active USB 2.0 standard downstream port (SDP) can request an input limit of up to 500 mA, bounded by the firmware maximum. The driver requires a fresh online, adapter, limit and maximum reading from the same USB session. PD, PPS and dedicated chargers stay under firmware control. Explicit `usb-sdp-ma=0` disables host limit writes. Positive values retain the existing manual override.
+- Compare separate CDC `power` cycles. `usb_mw` measures input and negative `battery_mw` means the battery supplies the shortfall. A 5 V, 500 mA port can supply at most 2.5 W before conversion losses.
 - **Host test**:
   ```sh
   python3 scripts/check-tb710fu-power-host.py

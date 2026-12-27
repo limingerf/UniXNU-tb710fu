@@ -4,6 +4,7 @@
 // QcomXnuUsbDebug@18bcc385 (MIT, itself derived from m1n1). No Vermeer code.
 // Board clocks, PHY, PMIC, SMMU and resource acquisition belong to CdcXnu.
 #include "CdcDwc3.h"
+#include "CdcUsbPower.h"
 #include "CdcAcmProtocol.h"
 
 #define GCTL 0xc110u
@@ -454,13 +455,15 @@ static int setup_request(struct tb710fu_dwc3 *d)
             n = tb710fu_cdc_build_device_descriptor(reply, 256, d->vendor_id, d->product_id, 0x0100);
             break;
         case 2:
-            n = tb710fu_cdc_build_configuration_descriptor(reply, 256, speed, 0x80, 50);
+            n = tb710fu_cdc_build_configuration_descriptor(reply, 256, speed, 0x80,
+                                                           TB710FU_USB2_CONFIGURED_MA / 2u);
             break;
         case 6:
             n = tb710fu_cdc_build_device_qualifier_descriptor(reply, 256);
             break;
         case 7:
-            n = tb710fu_cdc_build_other_speed_configuration_descriptor(reply, 256, speed, 0x80, 50);
+            n = tb710fu_cdc_build_other_speed_configuration_descriptor(reply, 256, speed, 0x80,
+                                                                       TB710FU_USB2_CONFIGURED_MA / 2u);
             break;
         case 3: {
             const char *text = (value & 255u) == 1 ? "TB710FU" :
@@ -881,6 +884,14 @@ static int pump(struct tb710fu_dwc3 *d)
     (void)transfer(d, EP_TX, TRB_NORMAL, TB710FU_DWC3_TX, (unsigned)bytes);
     d->tx_state = d->busy[EP_TX] ? TX_ACTIVE : TX_IDLE;
     return 1;
+}
+
+int tb710fu_dwc3_usb_active(struct tb710fu_dwc3 *d)
+{
+    if (!d->running || d->failed || !d->connected || !d->configured) return 0;
+    // DSTS.USBLNKST[21:18] == 0 is the active USB2 link. Exclude suspend,
+    // resume and controller halt even if the configuration is still cached.
+    return !(read_reg(d, DSTS) & (CONTROLLER_HALTED | (15u << 18)));
 }
 
 void tb710fu_dwc3_poll(struct tb710fu_dwc3 *d)

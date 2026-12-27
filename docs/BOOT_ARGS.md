@@ -31,7 +31,7 @@ tb710fu-gop=1 offline-legacy-gop=1 offline-legacy-validate=1
 offline-legacy-transfer=1 offline-legacy-pm=1 offline-legacy-phase=4
 offline-legacy-register=1 offline-legacy-cpu-present=1
 vsync=120 vsync-fixed=1
-adsp=2 battery=1 usb-sdp-ma=2000
+adsp=2 battery=1
 gpu-metal=1 gpu-power=9 gpu-addon=1 fb-half=2
 text-fixup0=dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5
 tb710fu-touch=3 tb710fu-keys=1
@@ -95,7 +95,8 @@ tb710fu-touch=3 tb710fu-keys=1
 |---|---|---|
 | `adsp=2` | `2` | Boots SM8650 ADSP (`adsp.mbn` + `adsp_dtb.mbn` from addon) and brings up SMEM/SMP2P/IPCC/PMIC GLINK (`adsp=1` is read-only probe). |
 | `battery=1` | `1` | Publishes `IOPMPowerSource` from `qcom_battmgr` over PMIC GLINK. |
-| `usb-sdp-ma=2000` | `2000` | Requests 2000 mA USB input current limit via battmgr. |
+| `usb-sdp-ma` | omitted | After USB 2.0 configuration, automatic SDP input requests are bounded by the firmware maximum and 500 mA. Set `usb-sdp-ma=0` to leave the firmware limit unchanged. |
+| `armcpu-psci-idle` | `1` | Allows secondary cores to power down when the panel is off. Set `armcpu-psci-idle=0` to disable this idle path. |
 
 ### Prelinked Peripheral Drivers (Opt-In)
 | Subsystem | Boot Argument(s) | Status |

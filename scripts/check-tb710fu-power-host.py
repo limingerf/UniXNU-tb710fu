@@ -69,7 +69,8 @@ def main():
         'compile_ok': compile_result.returncode == 0,
         'run_exit': run.returncode,
         'run_ok': run.returncode == 0,
-        'sources': {str(p.relative_to(ROOT)): sha(p) for p in sources + [PACKAGE / 'Tb710fuBattmgr.h']},
+        'sources': {str(p.relative_to(ROOT)): sha(p) for p in sources +
+                    [PACKAGE / 'Tb710fuBattmgr.h', PACKAGE.parent / 'Tb710fuUsbCdc/CdcUsbPower.h']},
     }
     (OUT / 'report.json').write_text(json.dumps(report, indent=2) + '\n')
     if run.returncode:

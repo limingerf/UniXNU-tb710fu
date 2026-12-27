@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 #include "Tb710fuBattmgr.h"
+#include "../Tb710fuUsbCdc/CdcUsbPower.h"
 
 /* Battery properties as this board's firmware numbers them: the order of qti_battery_charger.ko's "battery_props"
  * strings for this device's vendor_dlkm, verified against that module's .rodata (offsets in the header comment).
@@ -49,8 +50,16 @@ void tb710fu_battmgr_init(Tb710fuBattmgr *b)
     for (unsigned i = 0; i < sizeof *b; ++i) ((uint8_t *)b)[i] = 0;
     b->cursor = NO_CYCLE;
     b->last_timeout = -1;
-    b->sdp_limit_ua = 0;  /* leave the firmware's input limit alone unless a boot argument asks for more */
     b->limit_port = -1;
+}
+
+void tb710fu_battmgr_usb_session(Tb710fuBattmgr *b, uint32_t session)
+{
+    if (b->usb_session == session) return;
+    b->usb_session = session;
+    b->sample_session = 0;
+    b->limit_due = 0;
+    b->limit_tries = 0;
 }
 
 uint32_t tb710fu_battmgr_enable_request(uint8_t out[TB710FU_BATTMGR_ENABLE_BYTES])
@@ -82,7 +91,11 @@ void tb710fu_battmgr_refresh(Tb710fuBattmgr *b, int slow)
         if (slow || !b->refresh_wanted) b->refresh_wanted = 1 + (slow != 0);
         return;
     }
-    b->slow_due = slow || !(b->valid & (1u << BmFull));
+    /* powerd needs all three pack readings. A successful full-charge read
+     * alone must not postpone a missing cycle count or design capacity. */
+    const uint32_t pack_fields = (1u << BmFull) | (1u << BmDesign) | (1u << BmCycles);
+    b->slow_due = slow || (b->valid & pack_fields) != pack_fields ||
+                  b->value[BmFull] <= 0 || b->value[BmDesign] <= 0 || b->value[BmCycles] < 0;
     b->cursor = 0;
     b->in_flight = 0;
     skip_to_wanted(b);
@@ -102,6 +115,7 @@ uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQ
         return TB710FU_BATTMGR_REQUEST_BYTES;
     }
     if (b->cursor == NO_CYCLE || b->cursor >= BmFields) return 0;
+    if (b->cursor == BmUsbOnline) b->sample_session = b->usb_session;
     header(out, kFields[b->cursor].opcode);
     put32(out + 12, 0);
     put32(out + 16, kFields[b->cursor].property);
@@ -110,20 +124,26 @@ uint32_t tb710fu_battmgr_next(Tb710fuBattmgr *b, uint8_t out[TB710FU_BATTMGR_REQ
     return TB710FU_BATTMGR_REQUEST_BYTES;
 }
 
-/* The input current limit a port type gets from the host side: a standard port (SDP 1) the configured value, a
- * charging downstream port (CDP 3) its 1.5 A; others (dedicated chargers, Type-C current, PD contracts) are the
- * firmware's own. Zero (the default) never writes. */
+/* Automatic budgeting applies only to a configured SDP. Never infer a grant
+ * from USB property 6, a cached status, or an absent/zero firmware limit. */
 static uint32_t wanted_limit(const Tb710fuBattmgr *b, int port)
 {
-    if (!b->sdp_limit_ua) return 0;
-    return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
+    if (b->sdp_limit_ua)
+        return port == 1 ? b->sdp_limit_ua : port == 3 ? 1500000u : 0u;
+    const uint32_t fields = (1u << BmUsbMax) | (1u << BmUsbLimit);
+    if (port != 1 || !b->usb_session || b->sample_session != b->usb_session ||
+        b->refresh_wanted || (b->valid & fields) != fields ||
+        b->value[BmUsbMax] <= 0 || b->value[BmUsbLimit] <= 0) return 0;
+    const uint32_t maximum = (uint32_t)b->value[BmUsbMax];
+    const uint32_t budget = TB710FU_USB2_CONFIGURED_MA * 1000u;
+    return maximum < budget ? maximum : budget;
 }
 
 /* After a cycle: a set is due when the port wants a higher limit than the firmware reports, at most three tries
  * per port type. */
 static void check_limit(Tb710fuBattmgr *b)
 {
-    if (!b->sdp_limit_ua) return;
+    if (!b->sdp_limit_ua && !b->usb_session) return;
     const int port = (b->valid & (1u << BmUsbOnline)) && b->value[BmUsbOnline] &&
         (b->valid & (1u << BmUsbAdapter)) ? b->value[BmUsbAdapter] : 0;
     if (port != b->limit_port) {b->limit_port = port; b->limit_tries = 0;}
@@ -225,6 +245,7 @@ void tb710fu_battmgr_snapshot(const Tb710fuBattmgr *b, Tb710fuBatterySnapshot *s
     s->full_mah = HAS(BmFull) ? V(BmFull) / 1000 : 0;
     s->design_mah = HAS(BmDesign) ? V(BmDesign) / 1000 : 0;
     s->cycles = HAS(BmCycles) ? V(BmCycles) : 0;
+    s->cycles_valid = HAS(BmCycles) && s->cycles >= 0;
     s->ctrl_limit_ua = HAS(BmCtrlLimit) ? V(BmCtrlLimit) : 0;
     /* The gauge reports times in seconds, and a negative or huge value when it has none. */
     s->time_to_empty_min = HAS(BmTimeToEmpty) && V(BmTimeToEmpty) > 0 && V(BmTimeToEmpty) < 100 * 3600 ? V(BmTimeToEmpty) / 60 : -1;

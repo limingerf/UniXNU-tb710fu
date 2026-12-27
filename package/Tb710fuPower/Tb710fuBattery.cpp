@@ -10,7 +10,7 @@
 // driver. One request is in flight at a time; a 2 s timer gives up on an unanswered one. Battery notifications
 // start a refresh at once, and a 60 s timer refreshes in any case (the fields that hardly change, every tenth
 // time). Charging itself is the DSP firmware's; the only write is the input current limit on a computer's USB port,
-// and only when the boot argument usb-sdp-ma asks for it.
+// automatically bounded by the USB2 configuration and the DSP's reported maximum on an SDP.
 //
 // The transport is a separate subsystem (Tb710fuPowerLink.h). Without it the driver prints one line saying so and
 // does not register: a power source with no readings would read as an empty battery.
@@ -26,10 +26,12 @@
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSSymbol.h>
+#include <libkern/c++/OSString.h>
 #include <pexpert/device_tree.h>
 #include <pexpert/pexpert.h>
 #include "QcomUcsi.h"
 #include "QcomAltmode.h"
+#include "../Tb710fuUsbCdc/CdcUsbPower.h"
 extern "C" {
 #include "Tb710fuBattmgr.h"
 #include "Tb710fuPowerLink.h"
@@ -117,6 +119,7 @@ class Tb710fuBattery : public IOPMPowerSource {
     uint32_t ucsiPending = 0;
     bool ucsiEnabled = true;
     uint32_t sdpLimit = 0;
+    bool autoSdp = true;
     Tb710fuPowerLink *link = nullptr;
 
     static void linkState(void *context, int up) {
@@ -146,8 +149,111 @@ class Tb710fuBattery : public IOPMPowerSource {
         self->inbox->interruptOccurred(nullptr, nullptr, 0);
     }
 
+    AppleSmartBatteryPack *pack = nullptr;
+    AppleSmartBatteryBank *bank = nullptr;
+    OSString *packLabel = nullptr;
+
+    void updatePack(OSDictionary *data) {
+        if (pack) {
+            pack->setProperty("BatteryData", data);
+            bank->setProperty("BatteryData", data);
+            return;
+        }
+        // Publish a complete hierarchy once, before registering the power source.
+        if (!data->getObject("DesignCapacity") || !data->getObject("MaxCapacity") ||
+            !data->getObject("CycleCount") || !data->getObject("Serial")) return;
+        auto *p = OSTypeAlloc(AppleSmartBatteryPack);
+        auto *b = OSTypeAlloc(AppleSmartBatteryBank);
+        if (p && b && p->init() && b->init() &&
+            p->setProperty("ID", (uint64_t)0, 32) &&
+            p->setProperty("BankCount", (uint64_t)1, 32) &&
+            b->setProperty("ID", (uint64_t)0, 32) &&
+            p->setProperty("BatteryData", data) && b->setProperty("BatteryData", data) &&
+            p->attach(this)) {
+            if (b->attach(p)) {
+                pack = p;
+                bank = b;
+                pack->registerService(kIOServiceSynchronous);
+                bank->registerService(kIOServiceSynchronous);
+                return;
+            }
+            p->detach(this);
+        }
+        OSSafeReleaseNULL(b);
+        OSSafeReleaseNULL(p);
+    }
+    void withdrawBatteryData() {
+        // setPSProperty ignores null. Remove both the staged and published copies.
+        properties->removeObject("BatteryData");
+        removeProperty("BatteryData");
+        if (pack) pack->removeProperty("BatteryData");
+        if (bank) bank->removeProperty("BatteryData");
+    }
+    void publishBatteryData(const Tb710fuBatterySnapshot &s) {
+        if ((bm.valid & (1u << BmPresent)) && !s.present) {
+            withdrawBatteryData();
+            return;
+        }
+        // Use a fresh snapshot so failed reads drop out, including after link loss.
+        // Unlike the percentage scale at the top level, these capacities are mAh.
+        OSDictionary *data = OSDictionary::withCapacity(17);
+        const OSSymbol *key = OSSymbol::withCString("BatteryData");
+        if (data && key) {
+            auto put = [data](const char *name, unsigned value) {
+                OSNumber *n = OSNumber::withNumber((unsigned long long)value, 32);
+                if (n) {data->setObject(name, n); n->release();}
+            };
+            if (s.design_mah > 0) put("DesignCapacity", s.design_mah);
+            if (s.full_mah > 0) {
+                put("FullChargeCapacity", s.full_mah);
+                put("MaxCapacity", s.full_mah);
+                put("NominalChargeCapacity", s.full_mah);
+                put("AppleRawMaxCapacity", s.full_mah);
+            }
+            if ((bm.valid & (1u << BmCharge)) && bm.value[BmCharge] >= 0) {
+                put("RemainingCapacity", s.raw_mah);
+                put("AppleRawCurrentCapacity", s.raw_mah);
+            }
+            if (s.charge_known && bm.value[BmCapacity] >= 0) put("StateOfCharge", s.percent);
+            if (s.cycles_valid) put("CycleCount", s.cycles);
+            auto telemetry = [data](const char *name, int64_t value) {
+                OSNumber *n = OSNumber::withNumber((uint64_t)value, 64);
+                if (n) {data->setObject(name, n); n->release();}
+            };
+            if (s.temperature_valid) {
+                telemetry("Temperature", s.temperature);
+                telemetry("VirtualTemperature", s.temperature);
+            }
+            if (s.voltage_mv > 0) put("Voltage", s.voltage_mv);
+            if (bm.valid & (1u << BmCurrent)) {
+                telemetry("AverageCurrent", s.current_ma);
+                telemetry("InstantAmperage", s.current_ma);
+            }
+            if (s.external_known && s.status_known) put("FullyCharged", s.fully_charged);
+            // Stable local pack label only. No chip ID or assumed health value.
+            if (!packLabel) packLabel = OSString::withCString("TB710FU-BAT0");
+            if (packLabel) {
+                const OSSymbol *serial = OSSymbol::withCString("Serial");
+                if (serial) setPSProperty(serial, packLabel);
+                OSSafeReleaseNULL(serial);
+                data->setObject("Serial", packLabel);
+            }
+            setPSProperty(key, data);
+            updatePack(data);
+        } else {
+            withdrawBatteryData();
+        }
+        OSSafeReleaseNULL(key);
+        OSSafeReleaseNULL(data);
+    }
+    void resetBatteryLink() {
+        withdrawBatteryData();
+        tb710fu_battmgr_init(&bm);
+        bm.sdp_limit_ua = sdpLimit;
+    }
     void pump() {
         if (!wasUp || !link) return;
+        if (autoSdp) tb710fu_battmgr_usb_session(&bm, tb710fu_cdc_usb_session());
         uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES];
         const uint32_t n = tb710fu_battmgr_next(&bm, out);
         if (!n) return;
@@ -256,7 +362,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         setMaxCapacity(100);
         setVoltage((unsigned)(s.voltage_mv > 0 ? s.voltage_mv : 0));
         setAmperage(s.current_ma);
-        if (s.cycles > 0) setCycleCount((unsigned)s.cycles);
+        if (s.cycles_valid) setCycleCount((unsigned)s.cycles);
         setTimeRemaining(s.charging ? (s.time_to_full_min >= 0 ? s.time_to_full_min : 0xffff)
                                     : (s.time_to_empty_min >= 0 ? s.time_to_empty_min : 0xffff));
         if (s.external_known && s.status_known) flag("FullyCharged", s.fully_charged);
@@ -276,6 +382,7 @@ class Tb710fuBattery : public IOPMPowerSource {
         if (s.full_mah > 0) {number("AppleRawMaxCapacity", s.full_mah); number("NominalChargeCapacity", s.full_mah);}
         if (s.design_mah > 0) number("DesignCapacity", s.design_mah);
         if (s.ctrl_limit_ua > 0) number("ChargeControlLimit", s.ctrl_limit_ua / 1000);
+        publishBatteryData(s);
         OSDictionary *adapter = OSDictionary::withCapacity(5);
         if (adapter) {
             // The same family mapping sheng verified: the USB family's error space, 0xe0004000 + n.
@@ -345,8 +452,7 @@ class Tb710fuBattery : public IOPMPowerSource {
                 self->ucsiPending = 0;
                 self->ucsi = {};
                 self->reportUcsi();
-                tb710fu_battmgr_init(&self->bm);
-                self->bm.sdp_limit_ua = self->sdpLimit;
+                self->resetBatteryLink();
                 self->wasUp = false;
             }
             const bool before = self->wasUp;
@@ -370,8 +476,7 @@ class Tb710fuBattery : public IOPMPowerSource {
             }
             if (!up && before) {
                 self->request->cancelTimeout();
-                tb710fu_battmgr_init(&self->bm);
-                self->bm.sdp_limit_ua = self->sdpLimit;
+                self->resetBatteryLink();
                 printf("TB710FU battery: channel down\n");
             }
         }
@@ -434,10 +539,17 @@ class Tb710fuBattery : public IOPMPowerSource {
     }
 
 public:
+    void free() override {
+        OSSafeReleaseNULL(bank);
+        OSSafeReleaseNULL(pack);
+        OSSafeReleaseNULL(packLabel);
+        IOPMPowerSource::free();
+    }
     bool startBattery() {
         tb710fu_battmgr_init(&bm);
         uint32_t ma = 0;
-        if (PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma)) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
+        autoSdp = !PE_parse_boot_argn("usb-sdp-ma", &ma, sizeof ma);
+        if (!autoSdp) bm.sdp_limit_ua = ma > 3000 ? 3000000u : ma * 1000u;
         sdpLimit = bm.sdp_limit_ua;
         uint32_t enableUcsi = 1;
         PE_parse_boot_argn("tb710fu-ucsi", &enableUcsi, sizeof enableUcsi);

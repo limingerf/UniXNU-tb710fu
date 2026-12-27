@@ -119,7 +119,7 @@ static void test_full_cycle(void)
     CHECK(s.raw_mah == 7100);
     CHECK(s.full_mah == 9800);
     CHECK(s.design_mah == 9900);
-    CHECK(s.cycles == 172);
+    CHECK(s.cycles_valid && s.cycles == 172);
     CHECK(s.time_to_full_min == 60);
     CHECK(s.time_to_empty_min == -1);
     CHECK(s.adapter_type == 6);
@@ -127,6 +127,29 @@ static void test_full_cycle(void)
     CHECK(s.adapter_ma == 2000);
     CHECK(s.usb_power_valid && s.battery_power_valid && s.source_watts == -1);
     CHECK(s.ctrl_limit_ua == 3000000);
+}
+
+static void test_cycle_count(void)
+{
+    Tb710fuBattmgr bm;
+    Tb710fuBatterySnapshot s;
+    tb710fu_battmgr_init(&bm);
+    tb710fu_battmgr_snapshot(&bm, &s);
+    CHECK(!s.cycles_valid);
+    bm.valid = (1u << BmCycles) | (1u << BmFull) | (1u << BmDesign) | (1u << BmCapacity);
+    bm.value[BmFull] = bm.value[BmDesign] = 8860000;
+    bm.value[BmCapacity] = 7300;
+    const int counts[] = {0, 104, 105, -1};
+    for (unsigned i = 0; i < sizeof counts / sizeof counts[0]; ++i) {
+        bm.value[BmCycles] = counts[i];
+        tb710fu_battmgr_snapshot(&bm, &s);
+        CHECK(s.cycles_valid == (counts[i] >= 0) && s.cycles == counts[i]);
+        CHECK(s.full_mah == 8860 && s.design_mah == 8860 && s.percent == 73);
+    }
+    bm.value[BmCycles] = 105;
+    bm.valid &= ~(1u << BmCycles);
+    tb710fu_battmgr_snapshot(&bm, &s);
+    CHECK(!s.cycles_valid);
 }
 
 static void test_unknown_capacity(void)
@@ -284,8 +307,19 @@ static void test_notification_and_enable(void)
 static void test_notification_info_is_slow(void)
 {
     Tb710fuBattmgr bm;
+    const uint32_t fields = (1u << BmFull) | (1u << BmDesign) | (1u << BmCycles);
+    const unsigned missing[] = {BmFull, BmDesign, BmCycles};
+    for (unsigned i = 0; i < 3; ++i) {
+        tb710fu_battmgr_init(&bm);
+        bm.valid = fields & ~(1u << missing[i]);
+        bm.value[BmFull] = bm.value[BmDesign] = 8860000;
+        tb710fu_battmgr_refresh(&bm, 0);
+        CHECK(bm.slow_due);
+    }
     tb710fu_battmgr_init(&bm);
-    bm.valid = 1u << BmFull;  /* the slow set is known, so an ordinary cycle skips it */
+    bm.valid = fields;
+    bm.value[BmFull] = bm.value[BmDesign] = 8860000;
+    bm.value[BmCycles] = 0;  /* zero cycles is a real reading */
     tb710fu_battmgr_refresh(&bm, 0);
     CHECK(bm.slow_due == 0);
     uint8_t note[24];
@@ -362,6 +396,83 @@ static void test_input_limit_policy(void)
     CHECK(low.limit_due == 900000 || low.limit_sets > 0);
 }
 
+/* Simulate a complete GLINK refresh. USB type deliberately stays SDP even
+ * for PD, since only the adapter property distinguishes those sources. */
+static void usb_cycle(Tb710fuBattmgr *bm, unsigned adapter, unsigned maximum,
+                      unsigned limit, int skip, unsigned next_session)
+{
+    tb710fu_battmgr_refresh(bm, 0);
+    for (unsigned i = 0; i < BmFields; ++i) {
+        const unsigned field = bm->cursor;
+        if (field < BmUsbOnline || field > BmUsbMax ||
+            (field != BmUsbOnline && field != BmUsbType && field != BmUsbAdapter &&
+             field != BmUsbMax && field != BmUsbLimit)) {
+            if (answer(bm, 0) == BmCycleDone) return;
+            continue;
+        }
+        uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES], reply[24];
+        CHECK(tb710fu_battmgr_next(bm, out) == sizeof out);
+        CHECK(get32(out + 8) == TB710FU_BATTMGR_OP_USB_GET);
+        const unsigned value = field == BmUsbAdapter ? adapter : field == BmUsbMax ? maximum :
+                               field == BmUsbLimit ? limit : 1u;
+        if (field == BmUsbMax) tb710fu_battmgr_usb_session(bm, next_session);
+        if ((int)field == skip) {
+            tb710fu_battmgr_timeout(bm);
+        } else {
+            frame(reply, TB710FU_BATTMGR_OP_USB_GET, get32(out + 16), value, 0);
+            CHECK(tb710fu_battmgr_receive(bm, reply, sizeof reply) == BmAnswer);
+        }
+    }
+    CHECK(0 && "USB cycle did not finish");
+}
+
+static void test_configured_sdp(void)
+{
+    Tb710fuBattmgr bm;
+    tb710fu_battmgr_init(&bm);
+    uint8_t out[TB710FU_BATTMGR_REQUEST_BYTES], reply[24];
+    usb_cycle(&bm, 1, 450000, 100000, -1, 0);
+    CHECK(!bm.limit_due);  /* unconfigured or auto disabled */
+    tb710fu_battmgr_usb_session(&bm, 1);
+    usb_cycle(&bm, 1, 450000, 100000, -1, 1);
+    CHECK(tb710fu_battmgr_next(&bm, out) == sizeof out);
+    CHECK(get32(out + 8) == TB710FU_BATTMGR_OP_USB_SET);
+    CHECK(get32(out + 16) == 5 && get32(out + 20) == 450000);
+    frame(reply, TB710FU_BATTMGR_OP_USB_SET, 5, 0, 0);
+    CHECK(tb710fu_battmgr_receive(&bm, reply, sizeof reply) == BmAnswer);
+    runCycle(&bm, 0);  /* readback now reports PD */
+    CHECK(!bm.limit_due && bm.limit_sets == 1);
+    usb_cycle(&bm, 1, 2000000, 100000, -1, 1);
+    CHECK(bm.limit_due == 500000);
+    tb710fu_battmgr_usb_session(&bm, 0);
+    CHECK(tb710fu_battmgr_next(&bm, out) == 0);  /* removed before send */
+    tb710fu_battmgr_usb_session(&bm, 2);
+    usb_cycle(&bm, 1, 450000, 100000, -1, 3);
+    CHECK(!bm.limit_due);  /* new host halfway through the sample */
+    const int missing[] = {BmUsbOnline, BmUsbAdapter, BmUsbLimit, BmUsbMax};
+    for (unsigned i = 0; i < sizeof missing / sizeof missing[0]; ++i) {
+        usb_cycle(&bm, 1, 450000, 100000, missing[i], 3);
+        CHECK(!bm.limit_due);
+    }
+    for (unsigned port = 2; port <= 8; ++port) {
+        usb_cycle(&bm, port, 2200000, 100000, -1, 3);
+        CHECK(!bm.limit_due);
+    }
+    usb_cycle(&bm, 1, 450000, 0, -1, 3);
+    CHECK(!bm.limit_due);
+    usb_cycle(&bm, 1, 0, 100000, -1, 3);
+    CHECK(!bm.limit_due);
+    usb_cycle(&bm, 1, 450000, 450000, -1, 3);
+    CHECK(!bm.limit_due);
+    for (unsigned i = 0; i < 3; ++i) {
+        usb_cycle(&bm, 1, 450000, 100000, -1, 3);
+        CHECK(tb710fu_battmgr_next(&bm, out) == sizeof out && get32(out + 20) == 450000);
+        tb710fu_battmgr_timeout(&bm);
+    }
+    usb_cycle(&bm, 1, 450000, 100000, -1, 3);
+    CHECK(!bm.limit_due && bm.limit_tries == 3);
+}
+
 static void test_zero_limit_never_writes(void)
 {
     Tb710fuBattmgr bm;
@@ -378,6 +489,7 @@ int main(void)
 {
     printf("TB710FU battery codec host test\n");
     test_full_cycle();
+    test_cycle_count();
     test_unknown_capacity();
     test_measured_power();
     test_pd_input_and_net_discharge();
@@ -386,6 +498,7 @@ int main(void)
     test_notification_info_is_slow();
     test_ignores_foreign_and_malformed();
     test_input_limit_policy();
+    test_configured_sdp();
     test_zero_limit_never_writes();
     if (failures) {
         printf("result: %d check(s) failed\n", failures);
